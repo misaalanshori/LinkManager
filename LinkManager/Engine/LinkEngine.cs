@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using LinkManager.Configuration;
 using LinkManager.Hooks;
 using LinkManager.Models;
@@ -64,6 +65,13 @@ public sealed class LinkEngine : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
 
+    // Wakeup signal to interrupt poll sleep on OS network changes or ForceReevaluate
+    private readonly SemaphoreSlim _wakeSignal = new(0, 1);
+    private readonly object _networkEventLock = new();
+    private System.Threading.Timer? _networkDebounceTimer;
+    private bool _networkEventsSubscribed;
+    private const int NetworkChangeDebounceMs = 500;
+
     // Signal ForceReevaluate to the loop
     private volatile bool _forceReevaluate;
 
@@ -80,6 +88,16 @@ public sealed class LinkEngine : IDisposable
     /// <summary>Starts the background polling loop.</summary>
     public void Start()
     {
+        lock (_networkEventLock)
+        {
+            if (!_networkEventsSubscribed)
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+                _networkEventsSubscribed = true;
+            }
+        }
+
         _cts = new CancellationTokenSource();
         _loopTask = Task.Run(() => RunLoop(_cts.Token));
         Log("[Engine] Started.");
@@ -89,6 +107,20 @@ public sealed class LinkEngine : IDisposable
     public void Stop()
     {
         Log("[Engine] Stopping...");
+
+        lock (_networkEventLock)
+        {
+            if (_networkEventsSubscribed)
+            {
+                NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+                NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+                _networkEventsSubscribed = false;
+            }
+
+            _networkDebounceTimer?.Dispose();
+            _networkDebounceTimer = null;
+        }
+
         _cts?.Cancel();
         try { _loopTask?.Wait(TimeSpan.FromSeconds(5)); }
         catch (AggregateException) { }
@@ -103,6 +135,7 @@ public sealed class LinkEngine : IDisposable
         Log("[Engine] Force re-evaluate requested.");
         foreach (var a in _adapters) a.ResetCounters();
         _forceReevaluate = true;
+        SignalWake();
     }
 
     /// <summary>
@@ -271,6 +304,7 @@ public sealed class LinkEngine : IDisposable
                 if (_forceReevaluate)
                 {
                     _forceReevaluate = false;
+                    try { _wakeSignal.Wait(0); } catch (ObjectDisposedException) { break; }
                     Log("[Engine] Immediate re-poll (force).");
                     continue;
                 }
@@ -279,7 +313,7 @@ public sealed class LinkEngine : IDisposable
                     ? Math.Clamp(_config.OfflinePollIntervalMs, 500, Math.Max(500, _config.PollIntervalMs))
                     : _config.PollIntervalMs;
 
-                await Task.Delay(delayMs, ct);
+                await _wakeSignal.WaitAsync(delayMs, ct);
             }
             catch (OperationCanceledException)
             {
@@ -347,6 +381,79 @@ public sealed class LinkEngine : IDisposable
         _forceReevaluate = false;
     }
 
+    private void SignalWake()
+    {
+        try
+        {
+            if (_wakeSignal.CurrentCount == 0)
+                _wakeSignal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Already signaled — ignore
+        }
+        catch (ObjectDisposedException)
+        {
+            // Engine is disposing — ignore
+        }
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e)
+    {
+        lock (_networkEventLock)
+        {
+            if (!_networkEventsSubscribed) return;
+            _networkDebounceTimer?.Dispose();
+            _networkDebounceTimer = new System.Threading.Timer(
+                OnNetworkChangeDebounced,
+                null,
+                NetworkChangeDebounceMs,
+                Timeout.Infinite);
+        }
+    }
+
+    private void OnNetworkChangeDebounced(object? state)
+    {
+        if (IsPaused || IsCoolingDown) return;
+
+        var cts = _cts;
+        if (cts == null) return;
+        try
+        {
+            if (cts.IsCancellationRequested) return;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (ActiveGroupPriority < 0)
+        {
+            Log("[Engine] Network change detected while offline — probing immediately.");
+            SignalWake();
+            return;
+        }
+
+        // While online, only wake if a configured adapter actually changed state
+        var adapters = _adapters;
+        foreach (var adapter in adapters)
+        {
+            var iface = AdapterResolver.ResolveInterface(adapter.Identifier);
+            var ip = AdapterResolver.ResolveIp(adapter.Identifier, iface);
+            bool isPresent = ip != null;
+            int ifIndex = AdapterResolver.GetIpv4InterfaceIndex(iface);
+
+            if (isPresent != adapter.IsPresent ||
+                !string.Equals(ip, adapter.CurrentIp, StringComparison.Ordinal) ||
+                ifIndex != adapter.InterfaceIndex)
+            {
+                Log("[Engine] Configured adapter change detected — re-evaluating.");
+                SignalWake();
+                return;
+            }
+        }
+    }
+
     private void Log(string message) => OnLog?.Invoke(message);
 
     // ── IDisposable ───────────────────────────────────────────────────────────
@@ -355,5 +462,6 @@ public sealed class LinkEngine : IDisposable
     {
         Stop();
         _cts?.Dispose();
+        _wakeSignal.Dispose();
     }
 }
