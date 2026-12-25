@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace LinkManager.Models;
 
 /// <summary>
@@ -34,6 +36,11 @@ public sealed class AdapterState
     /// The Windows interface index used for netsh commands. -1 if not found.
     /// </summary>
     public int InterfaceIndex { get; set; } = -1;
+
+    /// <summary>
+    /// IPv4 DNS servers configured on this adapter (excluding loopback/any/none).
+    /// </summary>
+    public IReadOnlyList<IPAddress> DnsServers { get; set; } = Array.Empty<IPAddress>();
 
     /// <summary>
     /// True if the adapter currently exists in the OS and has an IPv4 address.

@@ -125,10 +125,13 @@ public sealed class ConnectivityProbe
     // ── Public API ────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Probes connectivity through the given source IP.
+    /// Probes connectivity through the given source IP (and optional interface index / DNS servers).
     /// Returns true only if the HTTP quorum is met with content-validated responses.
     /// </summary>
-    public async Task<bool> CheckConnectivity(string sourceIp)
+    public async Task<bool> CheckConnectivity(
+        string sourceIp,
+        int interfaceIndex = -1,
+        IReadOnlyList<IPAddress>? dnsServers = null)
     {
         // ── Phase 1: ICMP fast-fail (optional) ──────────────────────────────
         // If every ICMP probe fails, skip the slower HTTP probes — clearly dead.
@@ -156,7 +159,9 @@ public sealed class ConnectivityProbe
 
         // ── Phase 2: HTTP quorum with content validation ─────────────────────
         // Run all HTTP probes in parallel; count how many pass content validation.
-        var probeTasks = _httpTargets.Select(target => ProbeHttpValidated(sourceIp, target)).ToList();
+        var probeTasks = _httpTargets
+            .Select(target => ProbeHttpValidated(sourceIp, interfaceIndex, dnsServers, target))
+            .ToList();
         var probeResults = await Task.WhenAll(probeTasks);
 
         int passed = probeResults.Count(r => r);
@@ -211,25 +216,42 @@ public sealed class ConnectivityProbe
     /// For well-known endpoints, validates exact body/status.
     /// For unknown endpoints, applies captive-portal heuristics.
     /// </summary>
-    private async Task<bool> ProbeHttpValidated(string sourceIp, HttpProbeTarget target)
+    private async Task<bool> ProbeHttpValidated(
+        string sourceIp,
+        int interfaceIndex,
+        IReadOnlyList<IPAddress>? dnsServers,
+        HttpProbeTarget target)
     {
         try
         {
-            var sourceEndpoint = new IPEndPoint(IPAddress.Parse(sourceIp), 0);
+            var sourceIpAddr = IPAddress.Parse(sourceIp);
+            using var probeCts = new CancellationTokenSource(_timeoutMs);
 
             var handler = new SocketsHttpHandler
             {
                 ConnectTimeout = TimeSpan.FromMilliseconds(_timeoutMs),
                 // Disable auto-redirect: a redirect is itself a signal of captive portal
                 AllowAutoRedirect = false,
-                // Bind socket to the specific adapter's source IP
+                // Resolve DNS and bind TCP socket to the specific adapter
                 ConnectCallback = async (context, cancellationToken) =>
                 {
+                    var targetIp = await AdapterDnsResolver.ResolveIpv4Async(
+                        context.DnsEndPoint.Host,
+                        sourceIpAddr,
+                        interfaceIndex,
+                        dnsServers,
+                        _timeoutMs,
+                        cancellationToken);
+
+                    if (targetIp == null)
+                        throw new InvalidOperationException(
+                            $"DNS resolution failed for {context.DnsEndPoint.Host} via {sourceIp}");
+
                     var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                    socket.Bind(sourceEndpoint);
+                    AdapterDnsResolver.BindSocketToAdapter(socket, sourceIpAddr, interfaceIndex);
                     try
                     {
-                        await socket.ConnectAsync(context.DnsEndPoint, cancellationToken);
+                        await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), cancellationToken);
                         return new NetworkStream(socket, ownsSocket: true);
                     }
                     catch
@@ -247,13 +269,13 @@ public sealed class ConnectivityProbe
 
             // Use GET (not HEAD) so we can read and validate the response body
             using var request = new HttpRequestMessage(HttpMethod.Get, target.Url);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
 
             // Read body (limit to 2KB — enough for content validation, avoids large payloads)
-            using var contentStream = await response.Content.ReadAsStreamAsync();
+            using var contentStream = await response.Content.ReadAsStreamAsync(probeCts.Token);
             using var reader = new StreamReader(contentStream);
             var buffer = new char[2048];
-            int read = await reader.ReadAsync(buffer, 0, buffer.Length);
+            int read = await reader.ReadAsync(buffer.AsMemory(), probeCts.Token);
             string body = new string(buffer, 0, read);
 
             bool valid;

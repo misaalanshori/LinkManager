@@ -15,8 +15,14 @@ public static class AdapterResolver
     /// or null if the adapter is absent, unplugged, or still negotiating DHCP.
     /// </summary>
     public static string? ResolveIp(string identifier)
+        => ResolveIp(identifier, ResolveInterface(identifier));
+
+    /// <summary>
+    /// Returns the current IPv4 address from an already-resolved interface,
+    /// or null if the interface is null or has no IPv4 address.
+    /// </summary>
+    public static string? ResolveIp(string identifier, NetworkInterface? iface)
     {
-        var iface = ResolveInterface(identifier);
         if (iface == null) return null;
 
         // If identifier is a direct IP, return it as-is (already validated in ResolveInterface)
@@ -73,8 +79,13 @@ public static class AdapterResolver
     /// Returns the IPv4 interface index used by netsh commands, or -1 if not found.
     /// </summary>
     public static int ResolveInterfaceIndex(string identifier)
+        => GetIpv4InterfaceIndex(ResolveInterface(identifier));
+
+    /// <summary>
+    /// Returns the IPv4 interface index for an already-resolved interface, or -1 if unavailable.
+    /// </summary>
+    public static int GetIpv4InterfaceIndex(NetworkInterface? iface)
     {
-        var iface = ResolveInterface(identifier);
         if (iface == null) return -1;
 
         try
@@ -84,6 +95,32 @@ public static class AdapterResolver
         catch
         {
             return -1;
+        }
+    }
+
+    /// <summary>
+    /// Returns valid IPv4 DNS servers configured on an already-resolved interface,
+    /// excluding loopback, Any (0.0.0.0), and None (255.255.255.255).
+    /// </summary>
+    public static IReadOnlyList<IPAddress> GetIpv4DnsServers(NetworkInterface? iface)
+    {
+        if (iface == null) return Array.Empty<IPAddress>();
+
+        try
+        {
+            var servers = new List<IPAddress>();
+            foreach (var addr in iface.GetIPProperties().DnsAddresses)
+            {
+                if (addr.AddressFamily != AddressFamily.InterNetwork) continue;
+                if (IPAddress.IsLoopback(addr) || addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.None))
+                    continue;
+                servers.Add(addr);
+            }
+            return servers;
+        }
+        catch
+        {
+            return Array.Empty<IPAddress>();
         }
     }
 

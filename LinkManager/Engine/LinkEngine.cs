@@ -137,17 +137,22 @@ public sealed class LinkEngine : IDisposable
                 // ── Step 1: Resolve all adapters from live OS state ──────────
                 foreach (var adapter in _adapters)
                 {
-                    adapter.CurrentIp = AdapterResolver.ResolveIp(adapter.Identifier);
+                    var iface = AdapterResolver.ResolveInterface(adapter.Identifier);
+                    adapter.CurrentIp = AdapterResolver.ResolveIp(adapter.Identifier, iface);
                     adapter.IsPresent = adapter.CurrentIp != null;
-                    adapter.InterfaceIndex = AdapterResolver.ResolveInterfaceIndex(adapter.Identifier);
-                    adapter.InterfaceName = AdapterResolver.ResolveInterface(adapter.Identifier)?.Name;
+                    adapter.InterfaceIndex = AdapterResolver.GetIpv4InterfaceIndex(iface);
+                    adapter.InterfaceName = iface?.Name;
+                    adapter.DnsServers = AdapterResolver.GetIpv4DnsServers(iface);
                 }
 
                 // ── Step 2: Probe present adapters in parallel ───────────────
                 var presentAdapters = _adapters.Where(a => a.IsPresent).ToList();
                 var probeTasks = presentAdapters.Select(async adapter =>
                 {
-                    bool result = await _probe.CheckConnectivity(adapter.CurrentIp!);
+                    bool result = await _probe.CheckConnectivity(
+                        adapter.CurrentIp!,
+                        adapter.InterfaceIndex,
+                        adapter.DnsServers);
                     return (adapter, result);
                 });
                 var results = await Task.WhenAll(probeTasks);
