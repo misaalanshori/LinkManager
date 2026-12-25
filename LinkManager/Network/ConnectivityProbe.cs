@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -131,22 +130,36 @@ public sealed class ConnectivityProbe
     public async Task<bool> CheckConnectivity(
         string sourceIp,
         int interfaceIndex = -1,
-        IReadOnlyList<IPAddress>? dnsServers = null)
+        IReadOnlyList<IPAddress>? dnsServers = null,
+        CancellationToken ct = default)
     {
-        // ── Phase 1: ICMP fast-fail (optional) ──────────────────────────────
+        var sourceIpAddr = IPAddress.Parse(sourceIp);
+
+        // ── Phase 1: Parallel ICMP fast-fail (optional) ─────────────────────
+        // Fire all ICMP probes in parallel and exit on the first true IP_SUCCESS.
         // If every ICMP probe fails, skip the slower HTTP probes — clearly dead.
-        // If any ICMP probe succeeds, we do NOT return true here; we still require
-        // HTTP quorum, because ISP proxies can spoof ICMP for upstream IPs.
+        // ICMP success alone never declares an adapter healthy; HTTP quorum is still required.
         if (_enableIcmp && _icmpEndpoints.Count > 0)
         {
+            using var icmpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var icmpTasks = _icmpEndpoints
+                .Select(endpoint => PingIcmpAsync(sourceIpAddr, endpoint, interfaceIndex, dnsServers, icmpCts.Token))
+                .ToList();
+
             bool anyIcmpOk = false;
-            foreach (var endpoint in _icmpEndpoints)
+            while (icmpTasks.Count > 0)
             {
-                if (await PingIcmp(sourceIp, endpoint))
+                ct.ThrowIfCancellationRequested();
+                var finished = await Task.WhenAny(icmpTasks);
+                icmpTasks.Remove(finished);
+
+                var (endpoint, ok) = await finished;
+                if (ok)
                 {
+                    icmpCts.Cancel();
                     _log($"[Probe] {sourceIp} ICMP OK → {endpoint} (informational only, not sufficient for health)");
                     anyIcmpOk = true;
-                    break; // one success is enough to skip the fast-fail
+                    break;
                 }
             }
 
@@ -157,16 +170,43 @@ public sealed class ConnectivityProbe
             }
         }
 
-        // ── Phase 2: HTTP quorum with content validation ─────────────────────
-        // Run all HTTP probes in parallel; count how many pass content validation.
+        // ── Phase 2: Parallel HTTP quorum with early exit ───────────────────
+        // Exit as soon as quorum is met or becomes mathematically unreachable.
+        using var quorumCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var probeTasks = _httpTargets
-            .Select(target => ProbeHttpValidated(sourceIp, interfaceIndex, dnsServers, target))
+            .Select(target => ProbeHttpValidated(sourceIpAddr, sourceIp, interfaceIndex, dnsServers, target, quorumCts.Token))
             .ToList();
-        var probeResults = await Task.WhenAll(probeTasks);
 
-        int passed = probeResults.Count(r => r);
+        int passed = 0;
+        int remaining = probeTasks.Count;
+
+        while (probeTasks.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var finished = await Task.WhenAny(probeTasks);
+            probeTasks.Remove(finished);
+            remaining--;
+
+            if (await finished)
+                passed++;
+
+            if (passed >= _quorum)
+            {
+                quorumCts.Cancel();
+                _log($"[Probe] {sourceIp} HTTP quorum met: {passed}/{_httpTargets.Count} passed (need {_quorum}) → HEALTHY");
+                return true;
+            }
+
+            if (passed + remaining < _quorum)
+            {
+                quorumCts.Cancel();
+                _log($"[Probe] {sourceIp} HTTP quorum unreachable: {passed}/{_httpTargets.Count} passed, " +
+                     $"{remaining} remaining (need {_quorum}) → DEAD");
+                return false;
+            }
+        }
+
         bool healthy = passed >= _quorum;
-
         _log($"[Probe] {sourceIp} HTTP quorum: {passed}/{_httpTargets.Count} passed, " +
              $"need {_quorum} → {(healthy ? "HEALTHY" : "DEAD")}");
 
@@ -176,35 +216,44 @@ public sealed class ConnectivityProbe
     // ── ICMP ─────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Shells out to `ping -S sourceIp -n 1 -w timeoutMs endpoint`.
-    /// The -S flag binds the ICMP packet to the adapter's source IP so we test
-    /// through the correct adapter even when multiple adapters are up.
+    /// Sends an IPv4 ICMP echo request via Win32 IcmpSendEcho2Ex bound to the adapter's source IP.
     /// </summary>
-    private async Task<bool> PingIcmp(string sourceIp, string endpoint)
+    private async Task<(string Endpoint, bool Ok)> PingIcmpAsync(
+        IPAddress sourceIpAddr,
+        string endpoint,
+        int interfaceIndex,
+        IReadOnlyList<IPAddress>? dnsServers,
+        CancellationToken ct)
     {
         try
         {
-            var psi = new ProcessStartInfo
+            ct.ThrowIfCancellationRequested();
+
+            IPAddress? destIp;
+            if (IPAddress.TryParse(endpoint, out var parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
             {
-                FileName = "ping",
-                Arguments = $"-S {sourceIp} -n 1 -w {_timeoutMs} {endpoint}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+                destIp = parsed;
+            }
+            else
+            {
+                destIp = await AdapterDnsResolver.ResolveIpv4Async(
+                    endpoint,
+                    sourceIpAddr,
+                    interfaceIndex,
+                    dnsServers,
+                    _timeoutMs,
+                    ct);
+            }
 
-            using var proc = Process.Start(psi);
-            if (proc == null) return false;
+            if (destIp == null)
+                return (endpoint, false);
 
-            // Hard deadline slightly beyond the ping timeout
-            using var cts = new CancellationTokenSource(_timeoutMs + 1000);
-            await proc.WaitForExitAsync(cts.Token);
-            return proc.ExitCode == 0;
+            bool ok = await Task.Run(() => NativeIcmp.SendEcho(sourceIpAddr, destIp, _timeoutMs), ct);
+            return (endpoint, ok);
         }
         catch
         {
-            return false;
+            return (endpoint, false);
         }
     }
 
@@ -217,15 +266,17 @@ public sealed class ConnectivityProbe
     /// For unknown endpoints, applies captive-portal heuristics.
     /// </summary>
     private async Task<bool> ProbeHttpValidated(
+        IPAddress sourceIpAddr,
         string sourceIp,
         int interfaceIndex,
         IReadOnlyList<IPAddress>? dnsServers,
-        HttpProbeTarget target)
+        HttpProbeTarget target,
+        CancellationToken ct)
     {
         try
         {
-            var sourceIpAddr = IPAddress.Parse(sourceIp);
-            using var probeCts = new CancellationTokenSource(_timeoutMs);
+            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            probeCts.CancelAfter(_timeoutMs);
 
             var handler = new SocketsHttpHandler
             {
@@ -296,6 +347,10 @@ public sealed class ConnectivityProbe
             _log($"[Probe] {sourceIp} HTTP {(valid ? "✓" : "✗")} → {target.Url} " +
                  $"[{(int)response.StatusCode}] — {reason}");
             return valid;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception ex)
         {

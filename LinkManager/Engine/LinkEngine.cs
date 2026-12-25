@@ -164,7 +164,8 @@ public sealed class LinkEngine : IDisposable
                     bool result = await _probe.CheckConnectivity(
                         adapter.CurrentIp!,
                         adapter.InterfaceIndex,
-                        adapter.DnsServers);
+                        adapter.DnsServers,
+                        ct);
                     return (adapter, result);
                 });
                 var results = await Task.WhenAll(probeTasks);
