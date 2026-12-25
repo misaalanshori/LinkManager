@@ -20,7 +20,7 @@
   ],
   "httpTestEndpoints": [
     "http://www.msftconnecttest.com/connecttest.txt",
-    "https://www.msftncsi.com/ncsi.txt",
+    "http://www.msftncsi.com/ncsi.txt",
     "https://www.google.com/generate_204",
     "http://connectivitycheck.gstatic.com/generate_204",
     "http://www.gstatic.com/generate_204",

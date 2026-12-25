@@ -71,6 +71,12 @@ public sealed class ConnectivityProbe
                 (r, body) => r.IsSuccessStatusCode &&
                              body.Contains("visit_scheme=", StringComparison.OrdinalIgnoreCase),
 
+            // Cloudflare captive portal check (kept for compatibility with existing configs)
+            ["https://cp.cloudflare.com"] =
+                (r, _) => (int)r.StatusCode == 204,
+            ["http://cp.cloudflare.com"] =
+                (r, _) => (int)r.StatusCode == 204,
+
             // ── Mozilla ──────────────────────────────────────────────────────
 
             // Firefox NCSI: must return exactly "success" (plain text, no HTML)

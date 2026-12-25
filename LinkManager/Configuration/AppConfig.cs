@@ -30,13 +30,13 @@ public sealed class AppConfig
     {
         // Microsoft NCSI (modern + legacy)
         "http://www.msftconnecttest.com/connecttest.txt",
-        "https://www.msftncsi.com/ncsi.txt",
+        "http://www.msftncsi.com/ncsi.txt",
         // Google (desktop + Android + static CDN — three independent PoPs)
         "https://www.google.com/generate_204",
         "http://connectivitycheck.gstatic.com/generate_204",
         "http://www.gstatic.com/generate_204",
         // Cloudflare
-        "https://cp.cloudflare.com",
+        "https://1.1.1.1/cdn-cgi/trace",
         // Mozilla Firefox NCSI
         "http://detectportal.firefox.com/success.txt",
         // GNOME NetworkManager
