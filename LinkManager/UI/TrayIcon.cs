@@ -17,6 +17,7 @@ public sealed class TrayIcon : IDisposable
     private readonly ContextMenuStrip _menu;
     private readonly SynchronizationContext _syncContext;
     private AppConfig _config;
+    private bool _suppressMenuEvents;
 
     // Menu item references for toggling
     private ToolStripMenuItem _pauseItem = null!;
@@ -47,6 +48,7 @@ public sealed class TrayIcon : IDisposable
 
         // Wire engine events (must marshal to UI thread via BeginInvoke)
         engine.OnStateChanged += () => SafeInvoke(UpdateDisplay);
+        engine.OnConfigReloaded += cfg => SafeInvoke(() => UpdateConfig(cfg));
         engine.OnSwitchCompleted += group => SafeInvoke(() =>
         {
             var names = string.Join(", ", group.Select(a => a.Identifier));
@@ -115,12 +117,7 @@ public sealed class TrayIcon : IDisposable
 
         // Reload Config
         var reloadItem = new ToolStripMenuItem("Reload Config");
-        reloadItem.Click += (_, _) =>
-        {
-            var fresh = ConfigLoader.Load();
-            _config = fresh;
-            _engine.ReloadConfig(fresh);
-        };
+        reloadItem.Click += (_, _) => _engine.ReloadConfig(ConfigLoader.Load());
         menu.Items.Add(reloadItem);
 
         menu.Items.Add(new ToolStripSeparator());
@@ -221,14 +218,31 @@ public sealed class TrayIcon : IDisposable
         UpdateDisplay();
     }
 
+    private void UpdateConfig(AppConfig newConfig)
+    {
+        _config = newConfig;
+        _suppressMenuEvents = true;
+        try
+        {
+            _notificationsItem.Checked = newConfig.EnableNotifications;
+        }
+        finally
+        {
+            _suppressMenuEvents = false;
+        }
+        UpdateDisplay();
+    }
+
     private void OnNotificationsToggled(object? sender, EventArgs e)
     {
+        if (_suppressMenuEvents) return;
         _config.EnableNotifications = _notificationsItem.Checked;
         ConfigLoader.Save(_config);
     }
 
     private async void OnAutoStartToggled(object? sender, EventArgs e)
     {
+        if (_suppressMenuEvents) return;
         try
         {
             if (_autoStartItem.Checked)
@@ -241,7 +255,15 @@ public sealed class TrayIcon : IDisposable
         }
         catch (Exception ex)
         {
-            _autoStartItem.Checked = !_autoStartItem.Checked; // revert
+            _suppressMenuEvents = true;
+            try
+            {
+                _autoStartItem.Checked = !_autoStartItem.Checked; // revert
+            }
+            finally
+            {
+                _suppressMenuEvents = false;
+            }
             MessageBox.Show($"Failed to update startup task:\n{ex.Message}",
                 "LinkManager", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }

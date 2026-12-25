@@ -39,7 +39,8 @@ public sealed class SwitchProtocol
         IReadOnlyList<AdapterState> targetGroup,
         IReadOnlyList<AdapterState> allAdapters,
         HookRunner hookRunner,
-        int cooldownMs)
+        int cooldownMs,
+        CancellationToken ct = default)
     {
         var targetPriority = targetGroup.First().Priority;
         _log($"[Switch] Switching to priority group {targetPriority} " +
@@ -80,11 +81,12 @@ public sealed class SwitchProtocol
         }
 
         // Step 4: Run hooks
+        ct.ThrowIfCancellationRequested();
         await hookRunner.RunAll();
 
         // Step 5: Hold-down cooldown — prevents rapid re-switching while OS stabilizes
         _log($"[Switch] Holding down for {cooldownMs}ms...");
-        await Task.Delay(cooldownMs);
+        await Task.Delay(cooldownMs, ct);
 
         _log($"[Switch] Cooldown complete. Active group: {targetPriority}");
         OnSwitchCompleted?.Invoke(targetGroup);

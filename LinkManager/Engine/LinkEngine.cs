@@ -29,6 +29,9 @@ public sealed class LinkEngine : IDisposable
     /// <summary>Log messages from the engine and all subsystems.</summary>
     public event Action<string>? OnLog;
 
+    /// <summary>Fired after a config reload has been applied.</summary>
+    public event Action<AppConfig>? OnConfigReloaded;
+
     // ── Public state ──────────────────────────────────────────────────────────
 
     /// <summary>Live snapshot of all adapter states.</summary>
@@ -87,7 +90,8 @@ public sealed class LinkEngine : IDisposable
     {
         Log("[Engine] Stopping...");
         _cts?.Cancel();
-        _loopTask?.Wait(TimeSpan.FromSeconds(5));
+        try { _loopTask?.Wait(TimeSpan.FromSeconds(5)); }
+        catch (AggregateException) { }
         Log("[Engine] Stopped.");
     }
 
@@ -108,13 +112,21 @@ public sealed class LinkEngine : IDisposable
     public void ReloadConfig(AppConfig newConfig)
     {
         Log("[Engine] Config reloaded — rebuilding.");
+        bool wasRunning = _cts != null;
+
         _cts?.Cancel();
-        _loopTask?.Wait(TimeSpan.FromSeconds(3));
+        try { _loopTask?.Wait(TimeSpan.FromSeconds(3)); }
+        catch (AggregateException) { }
+        _cts?.Dispose();
+        _cts = null;
 
         _config = newConfig;
         RebuildFromConfig(newConfig);
 
-        if (_cts != null) // was running
+        OnConfigReloaded?.Invoke(newConfig);
+        OnStateChanged?.Invoke();
+
+        if (wasRunning)
             Start();
     }
 
@@ -219,13 +231,20 @@ public sealed class LinkEngine : IDisposable
                     IsCoolingDown = true;
                     OnStateChanged?.Invoke();
 
-                    await _switchProtocol.Execute(
-                        bestGroup.ToList(),
-                        _adapters,
-                        _hookRunner,
-                        _config.SwitchCooldownMs);
+                    try
+                    {
+                        await _switchProtocol.Execute(
+                            bestGroup.ToList(),
+                            _adapters,
+                            _hookRunner,
+                            _config.SwitchCooldownMs,
+                            ct);
+                    }
+                    finally
+                    {
+                        IsCoolingDown = false;
+                    }
 
-                    IsCoolingDown = false;
                     anyChanged = true;
                 }
                 // ── Step 7: Within-group member change (load-balance refresh) ─
@@ -311,6 +330,7 @@ public sealed class LinkEngine : IDisposable
         _switchProtocol.OnSwitchCompleted += group => OnSwitchCompleted?.Invoke(group);
 
         ActiveGroupPriority = -1;
+        IsCoolingDown = false;
         _forceReevaluate = false;
     }
 
