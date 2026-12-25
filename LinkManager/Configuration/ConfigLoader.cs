@@ -13,7 +13,10 @@ public static class ConfigLoader
         WriteIndented = true,
     };
 
+    private static readonly object _watchLock = new();
     private static FileSystemWatcher? _watcher;
+    private static System.Threading.Timer? _debounceTimer;
+    private static bool _isWatching;
 
     /// <summary>
     /// Resolves the config.json path: next to the exe in production,
@@ -42,17 +45,55 @@ public static class ConfigLoader
             return defaults;
         }
 
-        try
+        if (TryLoad(ConfigPath, out var config, msg => Console.Error.WriteLine(msg)) && config != null)
+            return config;
+
+        return new AppConfig();
+    }
+
+    /// <summary>
+    /// Attempts to read and deserialize <paramref name="path"/> safely using FileShare.ReadWrite
+    /// with retries on transient IOException locks. Returns false if the file cannot be read or parsed.
+    /// </summary>
+    public static bool TryLoad(string path, out AppConfig? config, Action<string>? log = null)
+    {
+        config = null;
+        const int maxAttempts = 3;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var json = File.ReadAllText(ConfigPath);
-            return JsonSerializer.Deserialize<AppConfig>(json, _jsonOptions) ?? new AppConfig();
+            try
+            {
+                using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                var json = reader.ReadToEnd();
+                var parsed = JsonSerializer.Deserialize<AppConfig>(json, _jsonOptions);
+                if (parsed == null)
+                {
+                    log?.Invoke($"[ConfigLoader] Deserialized null config from {path}");
+                    return false;
+                }
+
+                config = parsed;
+                return true;
+            }
+            catch (IOException ex) when (attempt < maxAttempts)
+            {
+                log?.Invoke($"[ConfigLoader] Transient IO error reading {path} (attempt {attempt}/{maxAttempts}): {ex.Message}");
+                Thread.Sleep(50 * attempt);
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[ConfigLoader] Failed to load {path}: {ex.Message}");
+                return false;
+            }
         }
-        catch (Exception ex)
-        {
-            // Log parse errors but don't crash — return defaults
-            Console.Error.WriteLine($"[ConfigLoader] Failed to parse config.json: {ex.Message}");
-            return new AppConfig();
-        }
+
+        return false;
     }
 
     /// <summary>
@@ -73,42 +114,74 @@ public static class ConfigLoader
 
     /// <summary>
     /// Starts watching config.json for external edits.
-    /// Calls <paramref name="onReloaded"/> with the fresh config on each change.
-    /// Debounced by 300ms to avoid double-fire from editors.
+    /// Calls <paramref name="onReloaded"/> with the fresh config only if loading succeeds.
     /// </summary>
     public static void Watch(Action<AppConfig> onReloaded)
+        => Watch(ConfigPath, onReloaded, debounceMs: 300);
+
+    internal static void Watch(string path, Action<AppConfig> onReloaded, int debounceMs = 300, Action<string>? log = null)
     {
-        _watcher?.Dispose();
+        StopWatching();
 
-        var dir = Path.GetDirectoryName(ConfigPath)!;
-        var file = Path.GetFileName(ConfigPath);
+        var dir = Path.GetDirectoryName(path)!;
+        var file = Path.GetFileName(path);
 
-        _watcher = new FileSystemWatcher(dir, file)
+        lock (_watchLock)
         {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-
-        // Debounce timer — reset on each event, only fires after 300ms silence
-        System.Threading.Timer? debounce = null;
-
-        _watcher.Changed += (_, _) =>
-        {
-            debounce?.Dispose();
-            debounce = new System.Threading.Timer(_ =>
+            _isWatching = true;
+            _watcher = new FileSystemWatcher(dir, file)
             {
-                debounce?.Dispose();
-                debounce = null;
-                var fresh = Load();
-                onReloaded(fresh);
-            }, null, 300, Timeout.Infinite);
-        };
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName | NotifyFilters.CreationTime,
+                EnableRaisingEvents = true
+            };
+
+            void ScheduleReload()
+            {
+                lock (_watchLock)
+                {
+                    if (!_isWatching) return;
+                    _debounceTimer?.Dispose();
+                    _debounceTimer = new System.Threading.Timer(_ =>
+                    {
+                        lock (_watchLock)
+                        {
+                            if (!_isWatching) return;
+                            _debounceTimer?.Dispose();
+                            _debounceTimer = null;
+                        }
+
+                        if (TryLoad(path, out var fresh, log) && fresh != null)
+                        {
+                            lock (_watchLock)
+                            {
+                                if (!_isWatching) return;
+                            }
+                            onReloaded(fresh);
+                        }
+                    }, null, debounceMs, Timeout.Infinite);
+                }
+            }
+
+            _watcher.Changed += (_, _) => ScheduleReload();
+            _watcher.Created += (_, _) => ScheduleReload();
+            _watcher.Renamed += (_, e) =>
+            {
+                if (string.Equals(e.Name, file, StringComparison.OrdinalIgnoreCase))
+                    ScheduleReload();
+            };
+        }
     }
 
-    /// <summary>Stops watching config.json.</summary>
+    /// <summary>Stops watching config.json and cancels any pending debounce callback.</summary>
     public static void StopWatching()
     {
-        _watcher?.Dispose();
-        _watcher = null;
+        lock (_watchLock)
+        {
+            _isWatching = false;
+            _debounceTimer?.Dispose();
+            _debounceTimer = null;
+            _watcher?.Dispose();
+            _watcher = null;
+        }
     }
 }

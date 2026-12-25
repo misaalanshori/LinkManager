@@ -11,5 +11,5 @@ public interface IHook
     string Name { get; }
 
     /// <summary>Executes the hook action asynchronously.</summary>
-    Task ExecuteAsync();
+    Task ExecuteAsync(CancellationToken ct = default);
 }

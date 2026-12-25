@@ -54,10 +54,10 @@ internal sealed class DefaultMetricController : IMetricController
     public static readonly DefaultMetricController Instance = new();
 
     public Task SetMetricDual(int interfaceIndex, int metric, CancellationToken ct = default)
-        => MetricManager.SetMetricDual(interfaceIndex, metric);
+        => MetricManager.SetMetricDual(interfaceIndex, metric, ct);
 
     public Task ResetToAutomatic(int interfaceIndex, CancellationToken ct = default)
-        => MetricManager.ResetToAutomatic(interfaceIndex);
+        => MetricManager.ResetToAutomatic(interfaceIndex, ct);
 }
 
 internal sealed class SystemNetworkChangeSource : INetworkChangeSource

@@ -16,6 +16,14 @@ namespace LinkManager.Engine;
 /// </summary>
 public sealed class LinkEngine : IDisposable
 {
+    internal enum EngineLifecycleState
+    {
+        Created,
+        Running,
+        Stopped,
+        Disposed
+    }
+
     // ── Events ────────────────────────────────────────────────────────────────
 
     /// <summary>Fired whenever any adapter state changes (health, presence, active).</summary>
@@ -37,6 +45,11 @@ public sealed class LinkEngine : IDisposable
 
     /// <summary>Live snapshot of all adapter states.</summary>
     public IReadOnlyList<AdapterState> Adapters => _adapters;
+
+    internal EngineLifecycleState LifecycleState
+    {
+        get { lock (_lifecycleLock) return _lifecycleState; }
+    }
 
     /// <summary>
     /// Priority number of the currently active group, or -1 if all adapters are dead.
@@ -69,6 +82,8 @@ public sealed class LinkEngine : IDisposable
     private SwitchProtocol _switchProtocol = null!;   // set by RebuildFromConfig in ctor
     private HookRunner _hookRunner = null!;            // set by RebuildFromConfig in ctor
 
+    private readonly object _lifecycleLock = new();
+    private EngineLifecycleState _lifecycleState = EngineLifecycleState.Created;
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
 
@@ -118,14 +133,87 @@ public sealed class LinkEngine : IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
         _networkChangeDebounceMs = networkChangeDebounceMs;
 
-        _config = config;
-        RebuildFromConfig(config);
+        _config = config.Normalize(Log);
+        RebuildFromConfig(_config);
     }
 
     // ── Control ───────────────────────────────────────────────────────────────
 
     /// <summary>Starts the background polling loop.</summary>
     public void Start()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleState is EngineLifecycleState.Running or EngineLifecycleState.Disposed)
+                return;
+
+            StartUnlocked();
+        }
+
+        Log("[Engine] Started.");
+    }
+
+    /// <summary>Gracefully stops the polling loop.</summary>
+    public void Stop()
+    {
+        bool stopped = false;
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleState != EngineLifecycleState.Running)
+                return;
+
+            Log("[Engine] Stopping...");
+            StopUnlocked();
+            _lifecycleState = EngineLifecycleState.Stopped;
+            stopped = true;
+        }
+
+        if (stopped)
+            Log("[Engine] Stopped.");
+    }
+
+    /// <summary>
+    /// Resets all hysteresis counters and triggers an immediate probe on the next tick.
+    /// </summary>
+    public void ForceReevaluate()
+    {
+        Log("[Engine] Force re-evaluate requested.");
+        foreach (var a in _adapters) a.ResetCounters();
+        _forceReevaluate = true;
+        SignalWake();
+    }
+
+    /// <summary>
+    /// Applies a new config (e.g., after hot-reload from FileSystemWatcher).
+    /// Serialized with Start/Stop/Dispose; never resurrects a Stopped or Disposed engine.
+    /// </summary>
+    public void ReloadConfig(AppConfig newConfig)
+    {
+        AppConfig appliedConfig;
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleState == EngineLifecycleState.Disposed)
+                return;
+
+            Log("[Engine] Config reloaded — rebuilding.");
+            bool wasRunning = _lifecycleState == EngineLifecycleState.Running;
+
+            if (wasRunning)
+                StopUnlocked();
+
+            appliedConfig = newConfig.Normalize(Log);
+            _config = appliedConfig;
+            RebuildFromConfig(appliedConfig);
+
+            if (wasRunning)
+                StartUnlocked();
+        }
+
+        OnConfigReloaded?.Invoke(appliedConfig);
+        OnStateChanged?.Invoke();
+    }
+
+    private void StartUnlocked()
     {
         lock (_networkEventLock)
         {
@@ -138,15 +226,13 @@ public sealed class LinkEngine : IDisposable
         }
 
         _cts = new CancellationTokenSource();
-        _loopTask = Task.Run(() => RunLoop(_cts.Token));
-        Log("[Engine] Started.");
+        var token = _cts.Token;
+        _loopTask = Task.Run(() => RunLoop(token));
+        _lifecycleState = EngineLifecycleState.Running;
     }
 
-    /// <summary>Gracefully stops the polling loop.</summary>
-    public void Stop()
+    private void StopUnlocked()
     {
-        Log("[Engine] Stopping...");
-
         lock (_networkEventLock)
         {
             if (_networkEventsSubscribed)
@@ -164,46 +250,24 @@ public sealed class LinkEngine : IDisposable
             _networkDebounceTimer = null;
         }
 
-        _cts?.Cancel();
-        try { _loopTask?.Wait(TimeSpan.FromSeconds(5)); }
-        catch (AggregateException) { }
-        Log("[Engine] Stopped.");
-    }
-
-    /// <summary>
-    /// Resets all hysteresis counters and triggers an immediate probe on the next tick.
-    /// </summary>
-    public void ForceReevaluate()
-    {
-        Log("[Engine] Force re-evaluate requested.");
-        foreach (var a in _adapters) a.ResetCounters();
-        _forceReevaluate = true;
-        SignalWake();
-    }
-
-    /// <summary>
-    /// Applies a new config (e.g., after hot-reload from FileSystemWatcher).
-    /// Restarts the loop with fresh state.
-    /// </summary>
-    public void ReloadConfig(AppConfig newConfig)
-    {
-        Log("[Engine] Config reloaded — rebuilding.");
-        bool wasRunning = _cts != null;
-
-        _cts?.Cancel();
-        try { _loopTask?.Wait(TimeSpan.FromSeconds(3)); }
-        catch (AggregateException) { }
-        _cts?.Dispose();
+        var cts = _cts;
+        var loopTask = _loopTask;
         _cts = null;
+        _loopTask = null;
 
-        _config = newConfig;
-        RebuildFromConfig(newConfig);
+        if (cts != null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
 
-        OnConfigReloaded?.Invoke(newConfig);
-        OnStateChanged?.Invoke();
+        if (loopTask != null)
+        {
+            try { loopTask.Wait(TimeSpan.FromSeconds(10)); }
+            catch (AggregateException) { }
+        }
 
-        if (wasRunning)
-            Start();
+        cts?.Dispose();
     }
 
     // ── Main loop ─────────────────────────────────────────────────────────────
@@ -496,8 +560,17 @@ public sealed class LinkEngine : IDisposable
 
     public void Dispose()
     {
-        Stop();
-        _cts?.Dispose();
+        lock (_lifecycleLock)
+        {
+            if (_lifecycleState == EngineLifecycleState.Disposed)
+                return;
+
+            if (_lifecycleState == EngineLifecycleState.Running)
+                StopUnlocked();
+
+            _lifecycleState = EngineLifecycleState.Disposed;
+        }
+
         _wakeSignal.Dispose();
     }
 }

@@ -14,27 +14,42 @@ public sealed class HookRunner
     public HookRunner(List<HookConfig> configs, Action<string>? log = null)
     {
         _log = log ?? Console.WriteLine;
+        _hooks = new List<IHook>();
 
-        _hooks = configs.Select<HookConfig, IHook>(c => c.Type.ToLowerInvariant() switch
+        foreach (var c in configs)
         {
-            "process" => new ProcessHook(c.Path, c.Args, _log),
-            _ => throw new InvalidOperationException($"Unknown hook type: '{c.Type}'")
-        }).ToList();
+            switch (c.Type?.ToLowerInvariant())
+            {
+                case "process":
+                    _hooks.Add(new ProcessHook(c.Path, c.Args, _log));
+                    break;
+                default:
+                    _log($"[Hooks] Skipping unknown hook type: '{c.Type}'");
+                    break;
+            }
+        }
     }
 
     /// <summary>
     /// Runs all hooks in order. Each hook failure is logged and skipped.
+    /// Cancellation stops remaining hooks and propagates OperationCanceledException.
     /// </summary>
-    public async Task RunAll()
+    public async Task RunAll(CancellationToken ct = default)
     {
         if (_hooks.Count == 0) return;
 
         _log($"[Hooks] Running {_hooks.Count} hook(s)...");
         foreach (var hook in _hooks)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
-                await hook.ExecuteAsync();
+                await hook.ExecuteAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                _log($"[Hooks] Cancelled during hook '{hook.Name}'.");
+                throw;
             }
             catch (Exception ex)
             {

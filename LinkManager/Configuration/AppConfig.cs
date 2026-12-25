@@ -105,4 +105,67 @@ public sealed class AppConfig
 
     /// <summary>Whether to register the app in Windows Task Scheduler at logon.</summary>
     public bool StartWithWindows { get; set; } = true;
+
+    /// <summary>
+    /// Returns a sanitized copy of this configuration with valid timing/threshold bounds,
+    /// blank adapter identifiers dropped, and negative priorities clamped to 0 so they
+    /// never collide with the -1 "all dead" sentinel.
+    /// </summary>
+    public AppConfig Normalize(Action<string>? log = null)
+    {
+        int ClampMin(int value, int min, string name)
+        {
+            if (value < min)
+            {
+                log?.Invoke($"[Config] {name} clamped from {value} to {min}");
+                return min;
+            }
+            return value;
+        }
+
+        var normalizedAdapters = new List<AdapterProfileConfig>();
+        if (Adapters != null)
+        {
+            foreach (var adapter in Adapters)
+            {
+                if (adapter == null || string.IsNullOrWhiteSpace(adapter.Identifier))
+                {
+                    log?.Invoke("[Config] Dropping adapter entry with empty identifier");
+                    continue;
+                }
+
+                int priority = adapter.Priority;
+                if (priority < 0)
+                {
+                    log?.Invoke($"[Config] Adapter '{adapter.Identifier}' priority clamped from {priority} to 0");
+                    priority = 0;
+                }
+
+                normalizedAdapters.Add(new AdapterProfileConfig
+                {
+                    Identifier = adapter.Identifier.Trim(),
+                    Priority = priority
+                });
+            }
+        }
+
+        return new AppConfig
+        {
+            Adapters = normalizedAdapters,
+            TestEndpoints = TestEndpoints ?? new List<string>(),
+            HttpTestEndpoints = HttpTestEndpoints ?? new List<string>(),
+            PollIntervalMs = ClampMin(PollIntervalMs, 250, nameof(PollIntervalMs)),
+            OfflinePollIntervalMs = ClampMin(OfflinePollIntervalMs, 250, nameof(OfflinePollIntervalMs)),
+            SwitchCooldownMs = ClampMin(SwitchCooldownMs, 0, nameof(SwitchCooldownMs)),
+            FailThreshold = ClampMin(FailThreshold, 1, nameof(FailThreshold)),
+            RestoreThreshold = ClampMin(RestoreThreshold, 1, nameof(RestoreThreshold)),
+            OfflineRestoreThreshold = ClampMin(OfflineRestoreThreshold, 1, nameof(OfflineRestoreThreshold)),
+            ProbeTimeoutMs = ClampMin(ProbeTimeoutMs, 100, nameof(ProbeTimeoutMs)),
+            ProbeQuorum = ProbeQuorum,
+            EnableIcmpProbe = EnableIcmpProbe,
+            Hooks = Hooks ?? new List<HookConfig>(),
+            EnableNotifications = EnableNotifications,
+            StartWithWindows = StartWithWindows
+        };
+    }
 }

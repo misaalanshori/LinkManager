@@ -21,9 +21,11 @@ public sealed class ProcessHook : IHook
         _log = log ?? Console.WriteLine;
     }
 
-    public async Task ExecuteAsync()
+    public async Task ExecuteAsync(CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         _log($"[Hook] Running: {Name}");
+        Process? proc = null;
         try
         {
             var psi = new ProcessStartInfo(_path, _args)
@@ -34,22 +36,39 @@ public sealed class ProcessHook : IHook
                 RedirectStandardError = true
             };
 
-            using var proc = Process.Start(psi)
+            proc = Process.Start(psi)
                 ?? throw new InvalidOperationException($"Failed to start process: {_path}");
 
-            var stdout = proc.StandardOutput.ReadToEndAsync();
-            var stderr = proc.StandardError.ReadToEndAsync();
+            var stdout = proc.StandardOutput.ReadToEndAsync(ct);
+            var stderr = proc.StandardError.ReadToEndAsync(ct);
 
-            await proc.WaitForExitAsync();
+            await proc.WaitForExitAsync(ct);
             await Task.WhenAll(stdout, stderr);
 
             _log($"[Hook] Exit {proc.ExitCode}: {_path}");
             if (!string.IsNullOrWhiteSpace(stderr.Result))
                 _log($"[Hook] STDERR: {stderr.Result.Trim()}");
         }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (proc != null && !proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Best-effort cleanup
+            }
+            throw;
+        }
         catch (Exception ex)
         {
             _log($"[Hook] ERROR running {Name}: {ex.Message}");
+        }
+        finally
+        {
+            proc?.Dispose();
         }
     }
 }

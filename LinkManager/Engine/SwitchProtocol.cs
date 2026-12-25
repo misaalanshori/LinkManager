@@ -94,7 +94,7 @@ public sealed class SwitchProtocol
 
         // Step 4: Run hooks
         ct.ThrowIfCancellationRequested();
-        await hookRunner.RunAll();
+        await hookRunner.RunAll(ct);
 
         // Step 5: Hold-down cooldown — prevents rapid re-switching while OS stabilizes
         _log($"[Switch] Holding down for {cooldownMs}ms...");

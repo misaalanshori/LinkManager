@@ -150,8 +150,7 @@ public sealed class ConnectivityProbe : IConnectivityProber
             bool anyIcmpOk = false;
             while (icmpTasks.Count > 0)
             {
-                ct.ThrowIfCancellationRequested();
-                var finished = await Task.WhenAny(icmpTasks);
+                var finished = await Task.WhenAny(icmpTasks).WaitAsync(ct);
                 icmpTasks.Remove(finished);
 
                 var (endpoint, ok) = await finished;
@@ -183,8 +182,7 @@ public sealed class ConnectivityProbe : IConnectivityProber
 
         while (probeTasks.Count > 0)
         {
-            ct.ThrowIfCancellationRequested();
-            var finished = await Task.WhenAny(probeTasks);
+            var finished = await Task.WhenAny(probeTasks).WaitAsync(ct);
             probeTasks.Remove(finished);
             remaining--;
 
