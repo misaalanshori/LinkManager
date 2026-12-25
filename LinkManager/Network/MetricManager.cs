@@ -97,11 +97,15 @@ public static class MetricManager
             proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("Failed to start netsh");
 
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+
             await proc.WaitForExitAsync(ct);
+            await Task.WhenAll(stdoutTask, stderrTask);
 
             if (proc.ExitCode != 0)
             {
-                var err = await proc.StandardError.ReadToEndAsync(ct);
+                var err = stderrTask.Result;
                 throw new InvalidOperationException(
                     $"netsh failed (exit {proc.ExitCode}): {err.Trim()}");
             }

@@ -11,7 +11,7 @@ public sealed class HookRunner
     private readonly List<IHook> _hooks;
     private readonly Action<string> _log;
 
-    public HookRunner(List<HookConfig> configs, Action<string>? log = null)
+    public HookRunner(List<HookConfig> configs, Action<string>? log = null, int hookTimeoutMs = 30000)
     {
         _log = log ?? Console.WriteLine;
         _hooks = new List<IHook>();
@@ -21,7 +21,7 @@ public sealed class HookRunner
             switch (c.Type?.ToLowerInvariant())
             {
                 case "process":
-                    _hooks.Add(new ProcessHook(c.Path, c.Args, _log));
+                    _hooks.Add(new ProcessHook(c.Path, c.Args, _log, hookTimeoutMs));
                     break;
                 default:
                     _log($"[Hooks] Skipping unknown hook type: '{c.Type}'");

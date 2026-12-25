@@ -279,6 +279,8 @@ public sealed class ConnectivityProbe : IConnectivityProber
 
             var handler = new SocketsHttpHandler
             {
+                // Bypass system/localhost proxies so probes test the bound adapter directly
+                UseProxy = false,
                 ConnectTimeout = TimeSpan.FromMilliseconds(_timeoutMs),
                 // Disable auto-redirect: a redirect is itself a signal of captive portal
                 AllowAutoRedirect = false,

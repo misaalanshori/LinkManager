@@ -129,7 +129,21 @@ public sealed class TrayIcon : IDisposable
 
         // Reload Config
         var reloadItem = new ToolStripMenuItem("Reload Config");
-        reloadItem.Click += (_, _) => _engine.ReloadConfig(ConfigLoader.Load());
+        reloadItem.Click += (_, _) =>
+        {
+            if (ConfigLoader.TryLoad(ConfigLoader.ConfigPath, out var fresh, msg => Console.Error.WriteLine(msg)) && fresh != null)
+            {
+                _engine.ReloadConfig(fresh);
+            }
+            else
+            {
+                MessageBox.Show(
+                    $"Failed to reload config.json — keeping previous configuration.\nPath: {ConfigLoader.ConfigPath}",
+                    "LinkManager",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        };
         menu.Items.Add(reloadItem);
 
         menu.Items.Add(new ToolStripSeparator());

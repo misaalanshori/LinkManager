@@ -1,6 +1,6 @@
 # LinkManager State Machines & Correctness Audit
 
-> **Status:** All confirmed issues (Issues 1–4) fixed and covered by 21 xUnit regression tests in `LinkManager.Tests`.
+> **Status:** All confirmed issues (Issues 1–4) and production hardening fixes are complete and covered by 24 xUnit regression tests in `LinkManager.Tests`.
 
 This document catalogs every **explicit** and **implicit** state machine in `LinkManager`, including states, invariants, transition tables, Mermaid diagrams, confirmed bugs found during the audit, fixes applied, and regression tests verifying each invariant.
 
@@ -88,7 +88,8 @@ Lifecycle is explicitly represented by `internal enum EngineLifecycleState { Cre
 - **INV-2.2:** `ReloadConfig()` when `Stopped` applies config and stays `Stopped`; `ReloadConfig()` when `Disposed` is a no-op.
 - **INV-2.3:** `Stop()` and `ReloadConfig()` cancel probes (`WaitAsync(ct)`), hooks (`Kill(entireProcessTree: true)`), `netsh` (`Kill(entireProcessTree: true)`), and cooldown (`Task.Delay(..., ct)`) before returning.
 - **INV-2.4:** `SetPaused(false)` wakes immediately via `_wakeSignal` and sets `_resetCountersFlag` so stale pre-pause counters are cleared on the loop thread before probing.
-- **INV-2.5:** `ForceReevaluate()` never mutates `_adapters` from caller threads; it executes exactly one immediate single-pass evaluation on the loop thread.
+- **INV-2.5:** `ForceReevaluate()` is ignored while paused and never mutates `_adapters` from caller threads; when running, it executes exactly one immediate single-pass evaluation on the loop thread.
+- **INV-2.6:** Single-instance guard (`Local\LinkManager_SingleInstance` mutex in `Program.cs`) prevents duplicate processes from fighting over `netsh` metrics or hooks.
 
 ### Transition Table
 
@@ -173,6 +174,7 @@ Executed by `SwitchProtocol.Execute(..., ct, onCommitted)` when `bestGroup.Key !
 - **INV-4.1:** `ActiveGroupPriority` is committed via `onCommitted` **only after** metrics finish and `IsActive` flags are updated (never prematurely before `SetMetricDual`).
 - **INV-4.2:** `IsCoolingDown` is always cleared in `finally`.
 - **INV-4.3:** Cancellation stops metric updates, running hook child processes, and cooldown promptly.
+- **INV-4.4:** Each `ProcessHook` enforces `HookTimeoutMs` (default `30000ms`, clamped `>= 1000ms`), killing hung process trees on timeout without crashing or stalling failover; `MetricManager.RunNetsh` drains both stdout and stderr concurrently before waiting for exit.
 
 ### Transition Table
 
@@ -202,6 +204,7 @@ Executed by `ConnectivityProbe.CheckConnectivity(...)` (implements `IConnectivit
 - **INV-5.2:** Both DNS UDP lookups and TCP HTTP sockets are pinned to the probed adapter (`IP_UNICAST_IF` + `Bind`).
 - **INV-5.3:** Literal IPv4 returns immediately; literal IPv6 returns `null` immediately without sending malformed UDP A-record queries.
 - **INV-5.4:** Caller cancellation exits `Task.WhenAny` loops immediately via `.WaitAsync(ct)`.
+- **INV-5.5:** HTTP probes set `UseProxy = false` so system/localhost proxies cannot intercept or break adapter-bound sockets.
 
 ---
 
@@ -214,7 +217,7 @@ Managed by `ConfigLoader.Watch(...)` / `TryLoad(...)` and `TrayIcon`.
 - Auto-start toggle: `Idle`, `UpdatingTaskScheduler` (`_autoStartBusy = true`, menu item disabled), `Reverting`.
 
 ### Invariants
-- **INV-6.1:** `TryLoad` uses `FileShare.ReadWrite | FileShare.Delete` with 3 retries on transient `IOException`; parse/IO errors never invoke `onReloaded` with empty defaults.
+- **INV-6.1:** `TryLoad` uses `FileShare.ReadWrite | FileShare.Delete` with 3 retries on transient `IOException`; parse/IO errors never invoke `onReloaded` with empty defaults. Manual tray **Reload Config** also uses `TryLoad` and preserves the previous configuration on error.
 - **INV-6.2:** `StopWatching()` atomically clears `_isWatching`, disposes `_debounceTimer`, and disposes `_watcher` under `_watchLock`.
 - **INV-6.3:** `Changed`, `Created`, and matching `Renamed` events trigger debounced reloads (supporting atomic-save editors).
 - **INV-6.4:** `_autoStartBusy` and disabling `_autoStartItem` serialize Task Scheduler updates and prevent concurrent `schtasks` races.
@@ -229,3 +232,4 @@ Managed by `ConfigLoader.Watch(...)` / `TryLoad(...)` and `TrayIcon`.
 | **Issue 2** | P1 | Updated `IsActive` for unplugged adapters in `RefreshGroupMetrics`, replaced mutable bootstrap threshold writes with per-call `failThresholdOverride`/`restoreThresholdOverride`, and committed `ActiveGroupPriority` via `onCommitted` after metrics & flags. | `7199218` | `StateInvariantTests.LoadBalancedGroup_UnpluggingOneMember_ClearsItsIsActiveFlag`, `HealthEvaluator_BootstrapOverrides_DoNotMutateConfiguredThresholds`, `SwitchProtocol_CancelledDuringMetricUpdate_DoesNotCommitActiveGroupPriority` |
 | **Issue 3** | P1 | Made `ForceReevaluate()` single-pass and race-free on the loop thread, replaced raw `IsPaused` field writes with `SetPaused(bool)` (immediate wake + stale counter reset), and suppressed switch completion toasts while paused. | `109ecd7` | `PauseAndForceReevaluateTests.ForceReevaluate_RestoresUnhealthyAdapterInSinglePass`, `PauseAndResume_HaltsProbing_WakesImmediately_AndResetsStaleFailureCounters` |
 | **Issue 4** | P2 | Added `PrimaryGroupPriority` and `TrayIcon.ComputeSystemState`, guarded `OnAutoStartToggled` with `_autoStartBusy`, unsubscribed engine events and guarded `_disposed` in `TrayIcon`, refreshed UI on presence/IP/name/failure-count changes without unnecessary metric writes, and rejected IPv6 literals in `AdapterDnsResolver`. | `895d4b0` | `UiProjectionAndEdgeCaseTests.ComputeSystemState_UsesConfiguredPrimaryPriority`, `PresenceFlipOnUnhealthyAdapter_FiresStateChanged_WithoutMetricWrites`, `AdapterDnsResolver_HandlesIpv4AndIpv6LiteralsWithoutNetwork`, `HealthEvaluator_EnforcesMinSuccessIntervalWithTimeProvider` |
+| **Hardening** | P1 | Bypassed system proxies (`UseProxy = false`) in `ConnectivityProbe`, switched manual **Reload Config** to `TryLoad`, added per-hook `HookTimeoutMs` kill-on-timeout, added single-instance mutex in `Program.cs`, drained `netsh` stdout/stderr before wait, ignored `ForceReevaluate()` while paused, and guarded `cts.Dispose()` on uncompleted loop task. | *(current commit)* | `ProductionHardeningTests.ProcessHook_TimesOutAndKillsHungProcess_WithoutThrowing`, `ForceReevaluate_WhilePaused_DoesNotArmSinglePassOverrideOnResume`, `AppConfig_Normalize_ClampsHookTimeoutMs` |

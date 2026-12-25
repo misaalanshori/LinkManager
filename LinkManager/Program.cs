@@ -10,6 +10,17 @@ static class Program
     [STAThread]
     static void Main()
     {
+        using var singleInstanceMutex = new Mutex(
+            initiallyOwned: true,
+            name: @"Local\LinkManager_SingleInstance",
+            out bool createdNew);
+
+        if (!createdNew)
+        {
+            Console.Error.WriteLine("[Startup] Another LinkManager instance is already running — exiting.");
+            return;
+        }
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
@@ -51,5 +62,6 @@ static class Program
         ConfigLoader.StopWatching();
         engine.Dispose();
         tray.Dispose();
+        GC.KeepAlive(singleInstanceMutex);
     }
 }

@@ -100,6 +100,9 @@ public sealed class AppConfig
     /// <summary>Hooks to run after every group switch event.</summary>
     public List<HookConfig> Hooks { get; set; } = new();
 
+    /// <summary>Maximum execution time in ms for a single process hook before killing it.</summary>
+    public int HookTimeoutMs { get; set; } = 30000;
+
     /// <summary>Whether to show Windows toast notifications on group switches.</summary>
     public bool EnableNotifications { get; set; } = true;
 
@@ -164,6 +167,7 @@ public sealed class AppConfig
             ProbeQuorum = ProbeQuorum,
             EnableIcmpProbe = EnableIcmpProbe,
             Hooks = Hooks ?? new List<HookConfig>(),
+            HookTimeoutMs = ClampMin(HookTimeoutMs, 1000, nameof(HookTimeoutMs)),
             EnableNotifications = EnableNotifications,
             StartWithWindows = StartWithWindows
         };

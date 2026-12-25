@@ -11,14 +11,16 @@ public sealed class ProcessHook : IHook
     private readonly string _path;
     private readonly string _args;
     private readonly Action<string> _log;
+    private readonly int _timeoutMs;
 
     public string Name => $"Process: {_path} {_args}".TrimEnd();
 
-    public ProcessHook(string path, string args, Action<string>? log = null)
+    public ProcessHook(string path, string args, Action<string>? log = null, int timeoutMs = 30000)
     {
         _path = path;
         _args = args;
         _log = log ?? Console.WriteLine;
+        _timeoutMs = Math.Max(100, timeoutMs);
     }
 
     public async Task ExecuteAsync(CancellationToken ct = default)
@@ -28,6 +30,9 @@ public sealed class ProcessHook : IHook
         Process? proc = null;
         try
         {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(_timeoutMs);
+
             var psi = new ProcessStartInfo(_path, _args)
             {
                 UseShellExecute = false,
@@ -39,27 +44,24 @@ public sealed class ProcessHook : IHook
             proc = Process.Start(psi)
                 ?? throw new InvalidOperationException($"Failed to start process: {_path}");
 
-            var stdout = proc.StandardOutput.ReadToEndAsync(ct);
-            var stderr = proc.StandardError.ReadToEndAsync(ct);
+            var stdout = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderr = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
 
-            await proc.WaitForExitAsync(ct);
+            await proc.WaitForExitAsync(timeoutCts.Token);
             await Task.WhenAll(stdout, stderr);
 
             _log($"[Hook] Exit {proc.ExitCode}: {_path}");
             if (!string.IsNullOrWhiteSpace(stderr.Result))
                 _log($"[Hook] STDERR: {stderr.Result.Trim()}");
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            KillProcessTree(proc);
+            _log($"[Hook] TIMEOUT ({_timeoutMs}ms): {Name}");
+        }
         catch (OperationCanceledException)
         {
-            try
-            {
-                if (proc != null && !proc.HasExited)
-                    proc.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                // Best-effort cleanup
-            }
+            KillProcessTree(proc);
             throw;
         }
         catch (Exception ex)
@@ -69,6 +71,19 @@ public sealed class ProcessHook : IHook
         finally
         {
             proc?.Dispose();
+        }
+    }
+
+    private static void KillProcessTree(Process? proc)
+    {
+        try
+        {
+            if (proc != null && !proc.HasExited)
+                proc.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            // Best-effort cleanup
         }
     }
 }

@@ -210,6 +210,12 @@ public sealed class LinkEngine : IDisposable
     /// </summary>
     public void ForceReevaluate()
     {
+        if (IsPaused)
+        {
+            Log("[Engine] Force re-evaluate ignored while paused.");
+            return;
+        }
+
         Log("[Engine] Force re-evaluate requested.");
         Interlocked.Exchange(ref _forceReevaluateFlag, 1);
         SignalWake();
@@ -299,7 +305,8 @@ public sealed class LinkEngine : IDisposable
             catch (AggregateException) { }
         }
 
-        cts?.Dispose();
+        if (loopTask == null || loopTask.IsCompleted)
+            cts?.Dispose();
     }
 
     // ── Main loop ─────────────────────────────────────────────────────────────
@@ -519,7 +526,7 @@ public sealed class LinkEngine : IDisposable
         _probe = _proberFactory(config);
 
         _healthEvaluator = new HealthEvaluator(config.FailThreshold, config.RestoreThreshold, _timeProvider);
-        _hookRunner = new HookRunner(config.Hooks, Log);
+        _hookRunner = new HookRunner(config.Hooks, Log, config.HookTimeoutMs);
 
         _switchProtocol = new SwitchProtocol(_metricController, Log, _timeProvider);
         _switchProtocol.OnSwitchStarted += group => OnSwitchStarted?.Invoke(group);
