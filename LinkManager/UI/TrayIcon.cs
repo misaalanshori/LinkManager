@@ -51,6 +51,7 @@ public sealed class TrayIcon : IDisposable
         engine.OnConfigReloaded += cfg => SafeInvoke(() => UpdateConfig(cfg));
         engine.OnSwitchCompleted += group => SafeInvoke(() =>
         {
+            if (_engine.IsPaused) return;
             var names = string.Join(", ", group.Select(a => a.Identifier));
             _toastNotifier.Notify("LinkManager — Network Switch", $"Now active: {names}");
         });
@@ -214,7 +215,7 @@ public sealed class TrayIcon : IDisposable
 
     private void OnPauseClicked(object? sender, EventArgs e)
     {
-        _engine.IsPaused = !_engine.IsPaused;
+        _engine.SetPaused(!_engine.IsPaused);
         UpdateDisplay();
     }
 

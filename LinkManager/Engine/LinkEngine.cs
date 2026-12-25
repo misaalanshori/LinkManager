@@ -60,10 +60,10 @@ public sealed class LinkEngine : IDisposable
     public bool IsCoolingDown { get; private set; }
 
     /// <summary>
-    /// Set to true to pause the polling loop (no metric changes, no probing).
-    /// Set from the tray icon "Pause" menu item.
+    /// True when polling is paused (no metric changes, no probing).
+    /// Controlled via <see cref="SetPaused"/>.
     /// </summary>
-    public volatile bool IsPaused;
+    public bool IsPaused => Volatile.Read(ref _isPaused) == 1;
 
     // ── Private fields ────────────────────────────────────────────────────────
 
@@ -94,8 +94,10 @@ public sealed class LinkEngine : IDisposable
     private INetworkChangeSource? _networkChangeSource;
     private bool _networkEventsSubscribed;
 
-    // Signal ForceReevaluate to the loop
-    private volatile bool _forceReevaluate;
+    // Signal ForceReevaluate and post-pause counter reset safely to the loop thread
+    private int _isPaused;
+    private int _forceReevaluateFlag;
+    private int _resetCountersFlag;
 
     // ── Constructor ───────────────────────────────────────────────────────────
 
@@ -173,13 +175,38 @@ public sealed class LinkEngine : IDisposable
     }
 
     /// <summary>
-    /// Resets all hysteresis counters and triggers an immediate probe on the next tick.
+    /// Pauses or resumes the polling loop safely.
+    /// Resuming wakes the loop immediately and clears stale pre-pause counters on the loop thread.
+    /// </summary>
+    public void SetPaused(bool paused)
+    {
+        int newValue = paused ? 1 : 0;
+        int prevValue = Interlocked.Exchange(ref _isPaused, newValue);
+        if (prevValue == newValue)
+            return;
+
+        if (!paused)
+        {
+            Log("[Engine] Resumed — resetting stale counters and probing immediately.");
+            Interlocked.Exchange(ref _resetCountersFlag, 1);
+            SignalWake();
+        }
+        else
+        {
+            Log("[Engine] Paused.");
+        }
+
+        OnStateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Requests an immediate single-pass re-evaluation on the loop thread without mutating
+    /// adapter state from the caller thread.
     /// </summary>
     public void ForceReevaluate()
     {
         Log("[Engine] Force re-evaluate requested.");
-        foreach (var a in _adapters) a.ResetCounters();
-        _forceReevaluate = true;
+        Interlocked.Exchange(ref _forceReevaluateFlag, 1);
         SignalWake();
     }
 
@@ -282,8 +309,17 @@ public sealed class LinkEngine : IDisposable
             {
                 if (IsPaused)
                 {
-                    await Task.Delay(_config.PollIntervalMs, ct);
+                    await _wakeSignal.WaitAsync(_config.PollIntervalMs, ct);
                     continue;
+                }
+
+                // Consume forced re-evaluation / post-resume counter reset safely on the loop thread
+                bool isForced = Interlocked.Exchange(ref _forceReevaluateFlag, 0) == 1;
+                bool resetCounters = Interlocked.Exchange(ref _resetCountersFlag, 0) == 1;
+                if (isForced || resetCounters)
+                {
+                    foreach (var a in _adapters)
+                        a.ResetCounters();
                 }
 
                 // ── Step 1: Resolve all adapters from live OS state ──────────
@@ -311,18 +347,19 @@ public sealed class LinkEngine : IDisposable
                 var results = await Task.WhenAll(probeTasks);
 
                 // ── Step 3: Apply hysteresis ─────────────────────────────────
-                // On bootstrap (first iteration), use override threshold=1 without mutating evaluator state
+                // On bootstrap or forced re-evaluate, use override threshold=1 without mutating evaluator state
                 bool bootstrap = isFirstIteration;
                 isFirstIteration = false;
+                bool singlePass = bootstrap || isForced;
 
                 bool isAllDead = ActiveGroupPriority < 0;
-                int? failOverride = bootstrap ? 1 : null;
-                int? restoreOverride = bootstrap
+                int? failOverride = singlePass ? 1 : null;
+                int? restoreOverride = singlePass
                     ? 1
                     : (isAllDead
                         ? Math.Clamp(_config.OfflineRestoreThreshold, 1, Math.Max(1, _config.RestoreThreshold))
                         : null);
-                TimeSpan? minSuccessSpacing = (!bootstrap && !isAllDead)
+                TimeSpan? minSuccessSpacing = (!singlePass && !isAllDead)
                     ? TimeSpan.FromMilliseconds(_config.PollIntervalMs * 0.75)
                     : null;
 
@@ -333,8 +370,8 @@ public sealed class LinkEngine : IDisposable
                 foreach (var absent in _adapters.Where(a => !a.IsPresent))
                     anyChanged |= _healthEvaluator.Evaluate(absent, false, restoreOverride, minSuccessSpacing, failOverride);
 
-                if (bootstrap)
-                    anyChanged = true; // always update metrics on bootstrap
+                if (singlePass)
+                    anyChanged = true; // always reconcile metrics on bootstrap / forced re-evaluate
 
                 // ── Step 4: Determine best group ─────────────────────────────
                 // Group adapters by priority, find lowest-priority group with ≥1 healthy member
@@ -401,15 +438,7 @@ public sealed class LinkEngine : IDisposable
                 if (anyChanged)
                     OnStateChanged?.Invoke();
 
-                // ── Wait for next tick (or skip delay if ForceReevaluate) ────
-                if (_forceReevaluate)
-                {
-                    _forceReevaluate = false;
-                    try { _wakeSignal.Wait(0); } catch (ObjectDisposedException) { break; }
-                    Log("[Engine] Immediate re-poll (force).");
-                    continue;
-                }
-
+                // ── Wait for next tick ───────────────────────────────────────
                 int delayMs = ActiveGroupPriority < 0
                     ? Math.Clamp(_config.OfflinePollIntervalMs, 500, Math.Max(500, _config.PollIntervalMs))
                     : _config.PollIntervalMs;
@@ -479,7 +508,8 @@ public sealed class LinkEngine : IDisposable
 
         ActiveGroupPriority = -1;
         IsCoolingDown = false;
-        _forceReevaluate = false;
+        Interlocked.Exchange(ref _forceReevaluateFlag, 0);
+        Interlocked.Exchange(ref _resetCountersFlag, 0);
     }
 
     private void SignalWake()
