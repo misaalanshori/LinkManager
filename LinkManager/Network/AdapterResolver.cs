@@ -44,6 +44,7 @@ public static class AdapterResolver
         if (string.IsNullOrWhiteSpace(identifier)) return null;
 
         bool isDirectIp = IPAddress.TryParse(identifier, out var parsedIp);
+        NetworkInterface? fallback = null;
 
         foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
         {
@@ -68,11 +69,17 @@ public static class AdapterResolver
                 bool descMatch = iface.Description.Contains(identifier, StringComparison.OrdinalIgnoreCase);
 
                 if (nameMatch || descMatch)
-                    return iface;
+                {
+                    // Prefer an interface that already has a usable (non-APIPA) IPv4 address
+                    if (GetFirstIpv4(iface) != null)
+                        return iface;
+
+                    fallback ??= iface;
+                }
             }
         }
 
-        return null;
+        return fallback;
     }
 
     /// <summary>
@@ -125,15 +132,32 @@ public static class AdapterResolver
     }
 
     /// <summary>
-    /// Returns the first IPv4 unicast address from an interface, or null.
+    /// Returns the first usable IPv4 unicast address (excluding loopback, Any, None,
+    /// and APIPA 169.254.0.0/16) from an interface, or null.
     /// </summary>
     private static string? GetFirstIpv4(NetworkInterface iface)
     {
         foreach (var unicast in iface.GetIPProperties().UnicastAddresses)
         {
-            if (unicast.Address.AddressFamily == AddressFamily.InterNetwork)
+            if (IsUsableIpv4(unicast.Address))
                 return unicast.Address.ToString();
         }
         return null;
+    }
+
+    private static bool IsUsableIpv4(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+
+        if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.None))
+            return false;
+
+        // Exclude APIPA / link-local addresses (169.254.0.0/16) assigned before DHCP completes
+        var bytes = address.GetAddressBytes();
+        if (bytes[0] == 169 && bytes[1] == 254)
+            return false;
+
+        return true;
     }
 }
