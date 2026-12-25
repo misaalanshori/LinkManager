@@ -31,11 +31,34 @@ public static class MetricManager
     }
 
     /// <summary>
-    /// Resets the interface metric back to Windows automatic (OSPF-calculated).
+    /// Resets both IPv4 and IPv6 interface metrics back to Windows automatic (OSPF-calculated).
     /// Called when all adapters are dead so the system isn't left in a broken state.
     /// </summary>
     public static async Task ResetToAutomatic(int interfaceIndex)
-        => await RunNetsh($"interface ipv4 set interface {interfaceIndex} metric=automatic");
+    {
+        Exception? firstError = null;
+
+        try
+        {
+            await RunNetsh($"interface ipv4 set interface {interfaceIndex} metric=automatic");
+        }
+        catch (Exception ex)
+        {
+            firstError ??= ex;
+        }
+
+        try
+        {
+            await RunNetsh($"interface ipv6 set interface {interfaceIndex} metric=automatic");
+        }
+        catch (Exception ex)
+        {
+            firstError ??= ex;
+        }
+
+        if (firstError != null)
+            throw firstError;
+    }
 
     /// <summary>
     /// Computes the fallback metric for a given priority group.
