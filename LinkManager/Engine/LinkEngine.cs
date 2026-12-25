@@ -311,37 +311,30 @@ public sealed class LinkEngine : IDisposable
                 var results = await Task.WhenAll(probeTasks);
 
                 // ── Step 3: Apply hysteresis ─────────────────────────────────
-                // On bootstrap (first iteration), use threshold=1 so we classify immediately
+                // On bootstrap (first iteration), use override threshold=1 without mutating evaluator state
                 bool bootstrap = isFirstIteration;
                 isFirstIteration = false;
 
-                if (bootstrap)
-                {
-                    // Temporarily lower thresholds for initial classification
-                    _healthEvaluator.UpdateThresholds(1, 1);
-                }
-
                 bool isAllDead = ActiveGroupPriority < 0;
-                int? restoreOverride = (!bootstrap && isAllDead)
-                    ? Math.Clamp(_config.OfflineRestoreThreshold, 1, Math.Max(1, _config.RestoreThreshold))
-                    : null;
+                int? failOverride = bootstrap ? 1 : null;
+                int? restoreOverride = bootstrap
+                    ? 1
+                    : (isAllDead
+                        ? Math.Clamp(_config.OfflineRestoreThreshold, 1, Math.Max(1, _config.RestoreThreshold))
+                        : null);
                 TimeSpan? minSuccessSpacing = (!bootstrap && !isAllDead)
                     ? TimeSpan.FromMilliseconds(_config.PollIntervalMs * 0.75)
                     : null;
 
                 bool anyChanged = false;
                 foreach (var (adapter, success) in results)
-                    anyChanged |= _healthEvaluator.Evaluate(adapter, success, restoreOverride, minSuccessSpacing);
+                    anyChanged |= _healthEvaluator.Evaluate(adapter, success, restoreOverride, minSuccessSpacing, failOverride);
 
                 foreach (var absent in _adapters.Where(a => !a.IsPresent))
-                    anyChanged |= _healthEvaluator.Evaluate(absent, false, restoreOverride, minSuccessSpacing);
+                    anyChanged |= _healthEvaluator.Evaluate(absent, false, restoreOverride, minSuccessSpacing, failOverride);
 
                 if (bootstrap)
-                {
-                    // Restore configured thresholds after first pass
-                    _healthEvaluator.UpdateThresholds(_config.FailThreshold, _config.RestoreThreshold);
                     anyChanged = true; // always update metrics on bootstrap
-                }
 
                 // ── Step 4: Determine best group ─────────────────────────────
                 // Group adapters by priority, find lowest-priority group with ≥1 healthy member
@@ -376,7 +369,6 @@ public sealed class LinkEngine : IDisposable
                 {
                     int newPriority = bestGroup.Key;
                     Log($"[Engine] Group change: {ActiveGroupPriority} → {newPriority}");
-                    ActiveGroupPriority = newPriority;
 
                     IsCoolingDown = true;
                     OnStateChanged?.Invoke();
@@ -388,7 +380,8 @@ public sealed class LinkEngine : IDisposable
                             _adapters,
                             _hookRunner,
                             _config.SwitchCooldownMs,
-                            ct);
+                            ct,
+                            committedPriority => ActiveGroupPriority = committedPriority);
                     }
                     finally
                     {
@@ -402,7 +395,7 @@ public sealed class LinkEngine : IDisposable
                 {
                     // Same group, but membership may have changed (e.g., one member died/recovered)
                     // Re-apply metrics without firing a full switch
-                    await RefreshGroupMetrics(bestGroup.ToList());
+                    await RefreshGroupMetrics(bestGroup.ToList(), ct);
                 }
 
                 if (anyChanged)
@@ -442,17 +435,23 @@ public sealed class LinkEngine : IDisposable
     /// Re-applies metrics for the current active group when membership changes
     /// (e.g., one adapter in a load-balanced group fails) without triggering a full switch.
     /// </summary>
-    private async Task RefreshGroupMetrics(List<AdapterState> currentGroupHealthy)
+    private async Task RefreshGroupMetrics(List<AdapterState> currentGroupHealthy, CancellationToken ct)
     {
         int activePriority = ActiveGroupPriority;
+
+        // Update IsActive for ALL adapters first, including unplugged ones (InterfaceIndex < 0)
+        foreach (var adapter in _adapters)
+        {
+            adapter.IsActive = adapter.Priority == activePriority && adapter.IsHealthy && adapter.IsPresent;
+        }
+
         var tasks = _adapters
             .Where(a => a.InterfaceIndex >= 0)
             .Select(async adapter =>
             {
-                bool isActive = adapter.Priority == activePriority && adapter.IsHealthy;
-                adapter.IsActive = isActive;
-                int metric = isActive ? 10 : MetricManager.ComputeFallbackMetric(adapter.Priority);
-                try { await _metricController.SetMetricDual(adapter.InterfaceIndex, metric); }
+                int metric = adapter.IsActive ? 10 : MetricManager.ComputeFallbackMetric(adapter.Priority);
+                try { await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct); }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { Log($"[Engine] Metric refresh failed for {adapter.Identifier}: {ex.Message}"); }
             });
         await Task.WhenAll(tasks);

@@ -30,7 +30,8 @@ public sealed class HealthEvaluator
         AdapterState adapter,
         bool probeSuccess,
         int? restoreThresholdOverride = null,
-        TimeSpan? minSuccessInterval = null)
+        TimeSpan? minSuccessInterval = null,
+        int? failThresholdOverride = null)
     {
         // Adapter is physically absent — force unhealthy immediately, no hysteresis
         if (!adapter.IsPresent)
@@ -77,7 +78,8 @@ public sealed class HealthEvaluator
             adapter.ConsecutiveSuccesses = 0;
             adapter.LastSuccessCountedAtUtc = DateTimeOffset.MinValue;
 
-            if (adapter.IsHealthy && adapter.ConsecutiveFailures >= FailThreshold)
+            int effectiveFailThreshold = Math.Max(1, failThresholdOverride ?? FailThreshold);
+            if (adapter.IsHealthy && adapter.ConsecutiveFailures >= effectiveFailThreshold)
             {
                 adapter.IsHealthy = false;
                 return true; // CHANGED: healthy → unhealthy

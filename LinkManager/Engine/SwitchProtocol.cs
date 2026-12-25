@@ -52,7 +52,8 @@ public sealed class SwitchProtocol
         IReadOnlyList<AdapterState> allAdapters,
         HookRunner hookRunner,
         int cooldownMs,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<int>? onCommitted = null)
     {
         var targetPriority = targetGroup.First().Priority;
         _log($"[Switch] Switching to priority group {targetPriority} " +
@@ -78,6 +79,10 @@ public sealed class SwitchProtocol
                     await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct);
                     _log($"[Switch] {adapter.Identifier} → metric {metric}");
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _log($"[Switch] Failed to set metric for {adapter.Identifier}: {ex.Message}");
@@ -85,12 +90,14 @@ public sealed class SwitchProtocol
             });
 
         await Task.WhenAll(metricTasks);
+        ct.ThrowIfCancellationRequested();
 
-        // Step 3: Update IsActive flags
+        // Step 3: Update IsActive flags and commit ActiveGroupPriority atomically with metrics
         foreach (var adapter in allAdapters)
         {
-            adapter.IsActive = adapter.Priority == targetPriority && adapter.IsHealthy;
+            adapter.IsActive = adapter.Priority == targetPriority && adapter.IsHealthy && adapter.IsPresent;
         }
+        onCommitted?.Invoke(targetPriority);
 
         // Step 4: Run hooks
         ct.ThrowIfCancellationRequested();
