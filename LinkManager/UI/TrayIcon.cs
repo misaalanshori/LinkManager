@@ -18,6 +18,13 @@ public sealed class TrayIcon : IDisposable
     private readonly SynchronizationContext _syncContext;
     private AppConfig _config;
     private bool _suppressMenuEvents;
+    private bool _autoStartBusy;
+    private bool _disposed;
+
+    // Stored event delegates so Dispose() cleanly unsubscribes
+    private readonly Action _onStateChanged;
+    private readonly Action<AppConfig> _onConfigReloaded;
+    private readonly Action<IReadOnlyList<AdapterState>> _onSwitchCompleted;
 
     // Menu item references for toggling
     private ToolStripMenuItem _pauseItem = null!;
@@ -46,15 +53,19 @@ public sealed class TrayIcon : IDisposable
 
         _toastNotifier = new ToastNotifier(_notifyIcon, () => _config.EnableNotifications);
 
-        // Wire engine events (must marshal to UI thread via BeginInvoke)
-        engine.OnStateChanged += () => SafeInvoke(UpdateDisplay);
-        engine.OnConfigReloaded += cfg => SafeInvoke(() => UpdateConfig(cfg));
-        engine.OnSwitchCompleted += group => SafeInvoke(() =>
+        // Wire engine events (must marshal to UI thread via SynchronizationContext)
+        _onStateChanged = () => SafeInvoke(UpdateDisplay);
+        _onConfigReloaded = cfg => SafeInvoke(() => UpdateConfig(cfg));
+        _onSwitchCompleted = group => SafeInvoke(() =>
         {
             if (_engine.IsPaused) return;
             var names = string.Join(", ", group.Select(a => a.Identifier));
             _toastNotifier.Notify("LinkManager — Network Switch", $"Now active: {names}");
         });
+
+        engine.OnStateChanged += _onStateChanged;
+        engine.OnConfigReloaded += _onConfigReloaded;
+        engine.OnSwitchCompleted += _onSwitchCompleted;
 
         // Initial display
         UpdateDisplay();
@@ -139,6 +150,7 @@ public sealed class TrayIcon : IDisposable
 
     private void UpdateDisplay()
     {
+        if (_disposed) return;
         UpdateIcon();
         UpdateTooltip();
         UpdateStatusLabel();
@@ -165,7 +177,7 @@ public sealed class TrayIcon : IDisposable
             lines.Add("LinkManager — Switching...");
         else if (_engine.ActiveGroupPriority < 0)
             lines.Add("LinkManager — No Internet");
-        else if (_engine.ActiveGroupPriority == 0)
+        else if (_engine.ActiveGroupPriority == _engine.PrimaryGroupPriority)
             lines.Add("LinkManager — Stable (Primary)");
         else
             lines.Add($"LinkManager — Backup (Group {_engine.ActiveGroupPriority})");
@@ -203,11 +215,22 @@ public sealed class TrayIcon : IDisposable
     }
 
     private IconRenderer.SystemState DetermineSystemState()
+        => ComputeSystemState(
+            _engine.IsPaused,
+            _engine.IsCoolingDown,
+            _engine.ActiveGroupPriority,
+            _engine.PrimaryGroupPriority);
+
+    internal static IconRenderer.SystemState ComputeSystemState(
+        bool isPaused,
+        bool isCoolingDown,
+        int activeGroupPriority,
+        int primaryGroupPriority)
     {
-        if (_engine.IsPaused) return IconRenderer.SystemState.Paused;
-        if (_engine.IsCoolingDown) return IconRenderer.SystemState.Switching;
-        if (_engine.ActiveGroupPriority < 0) return IconRenderer.SystemState.AllDead;
-        if (_engine.ActiveGroupPriority == 0) return IconRenderer.SystemState.PrimaryActive;
+        if (isPaused) return IconRenderer.SystemState.Paused;
+        if (isCoolingDown) return IconRenderer.SystemState.Switching;
+        if (activeGroupPriority < 0) return IconRenderer.SystemState.AllDead;
+        if (activeGroupPriority == primaryGroupPriority) return IconRenderer.SystemState.PrimaryActive;
         return IconRenderer.SystemState.BackupActive;
     }
 
@@ -243,7 +266,10 @@ public sealed class TrayIcon : IDisposable
 
     private async void OnAutoStartToggled(object? sender, EventArgs e)
     {
-        if (_suppressMenuEvents) return;
+        if (_suppressMenuEvents || _autoStartBusy || _disposed) return;
+
+        _autoStartBusy = true;
+        _autoStartItem.Enabled = false;
         try
         {
             if (_autoStartItem.Checked)
@@ -256,17 +282,26 @@ public sealed class TrayIcon : IDisposable
         }
         catch (Exception ex)
         {
-            _suppressMenuEvents = true;
-            try
+            if (!_disposed)
             {
-                _autoStartItem.Checked = !_autoStartItem.Checked; // revert
+                _suppressMenuEvents = true;
+                try
+                {
+                    _autoStartItem.Checked = !_autoStartItem.Checked; // revert
+                }
+                finally
+                {
+                    _suppressMenuEvents = false;
+                }
+                MessageBox.Show($"Failed to update startup task:\n{ex.Message}",
+                    "LinkManager", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            finally
-            {
-                _suppressMenuEvents = false;
-            }
-            MessageBox.Show($"Failed to update startup task:\n{ex.Message}",
-                "LinkManager", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _autoStartBusy = false;
+            if (!_disposed)
+                _autoStartItem.Enabled = true;
         }
     }
 
@@ -280,12 +315,33 @@ public sealed class TrayIcon : IDisposable
     /// Safe to call from any background thread or timer callback.
     /// </summary>
     private void SafeInvoke(Action action)
-        => _syncContext.Post(_ => action(), null);
+    {
+        if (_disposed) return;
+        try
+        {
+            _syncContext.Post(_ =>
+            {
+                if (!_disposed)
+                    action();
+            }, null);
+        }
+        catch (InvalidOperationException)
+        {
+            // UI message loop already torn down
+        }
+    }
 
     // ── IDisposable ───────────────────────────────────────────────────────────
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
+        _engine.OnStateChanged -= _onStateChanged;
+        _engine.OnConfigReloaded -= _onConfigReloaded;
+        _engine.OnSwitchCompleted -= _onSwitchCompleted;
+
         _notifyIcon.Visible = false;
         _currentIcon?.Dispose();
         _notifyIcon.Dispose();

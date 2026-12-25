@@ -56,6 +56,11 @@ public sealed class LinkEngine : IDisposable
     /// </summary>
     public int ActiveGroupPriority { get; private set; } = -1;
 
+    /// <summary>
+    /// Lowest configured priority number (primary group), or 0 if no adapters are configured.
+    /// </summary>
+    public int PrimaryGroupPriority { get; private set; }
+
     /// <summary>True while the hold-down cooldown is in progress after a switch.</summary>
     public bool IsCoolingDown { get; private set; }
 
@@ -323,14 +328,28 @@ public sealed class LinkEngine : IDisposable
                 }
 
                 // ── Step 1: Resolve all adapters from live OS state ──────────
+                bool displayChanged = false;
+                var prevFailures = new Dictionary<AdapterState, int>(_adapters.Count);
                 foreach (var adapter in _adapters)
                 {
+                    bool prevPresent = adapter.IsPresent;
+                    string? prevIp = adapter.CurrentIp;
+                    string? prevName = adapter.InterfaceName;
+                    prevFailures[adapter] = adapter.ConsecutiveFailures;
+
                     var info = _adapterRuntime.Resolve(adapter.Identifier);
                     adapter.CurrentIp = info.CurrentIp;
                     adapter.IsPresent = info.CurrentIp != null;
                     adapter.InterfaceIndex = info.InterfaceIndex;
                     adapter.InterfaceName = info.InterfaceName;
                     adapter.DnsServers = info.DnsServers;
+
+                    if (adapter.IsPresent != prevPresent ||
+                        !string.Equals(adapter.CurrentIp, prevIp, StringComparison.Ordinal) ||
+                        !string.Equals(adapter.InterfaceName, prevName, StringComparison.Ordinal))
+                    {
+                        displayChanged = true;
+                    }
                 }
 
                 // ── Step 2: Probe present adapters in parallel ───────────────
@@ -435,7 +454,7 @@ public sealed class LinkEngine : IDisposable
                     await RefreshGroupMetrics(bestGroup.ToList(), ct);
                 }
 
-                if (anyChanged)
+                if (anyChanged || displayChanged || _adapters.Any(a => a.IsPresent && !a.IsHealthy && a.ConsecutiveFailures != prevFailures[a]))
                     OnStateChanged?.Invoke();
 
                 // ── Wait for next tick ───────────────────────────────────────
@@ -506,6 +525,7 @@ public sealed class LinkEngine : IDisposable
         _switchProtocol.OnSwitchStarted += group => OnSwitchStarted?.Invoke(group);
         _switchProtocol.OnSwitchCompleted += group => OnSwitchCompleted?.Invoke(group);
 
+        PrimaryGroupPriority = _adapters.Count > 0 ? _adapters.Min(a => a.Priority) : 0;
         ActiveGroupPriority = -1;
         IsCoolingDown = false;
         Interlocked.Exchange(ref _forceReevaluateFlag, 0);

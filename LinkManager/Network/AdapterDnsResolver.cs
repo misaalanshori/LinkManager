@@ -53,9 +53,9 @@ internal static class AdapterDnsResolver
         int timeoutMs,
         CancellationToken ct)
     {
-        // Literal IPv4 fast path
-        if (IPAddress.TryParse(host, out var literal) && literal.AddressFamily == AddressFamily.InterNetwork)
-            return literal;
+        // Literal IP fast path (return IPv4 directly; reject IPv6 literals instead of sending malformed A queries)
+        if (IPAddress.TryParse(host, out var literal))
+            return literal.AddressFamily == AddressFamily.InterNetwork ? literal : null;
 
         var candidates = BuildServerCandidates(adapterDnsServers);
         int perServerTimeoutMs = Math.Clamp(timeoutMs / 2, 300, 800);
