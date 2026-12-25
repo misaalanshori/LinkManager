@@ -16,11 +16,23 @@ public sealed class SwitchProtocol
     /// <summary>Fired after cooldown completes. UI returns to stable state.</summary>
     public event Action<IReadOnlyList<AdapterState>>? OnSwitchCompleted;
 
+    private readonly IMetricController _metricController;
     private readonly Action<string> _log;
+    private readonly TimeProvider _timeProvider;
 
     public SwitchProtocol(Action<string>? log = null)
+        : this(DefaultMetricController.Instance, log, TimeProvider.System)
     {
+    }
+
+    internal SwitchProtocol(
+        IMetricController metricController,
+        Action<string>? log = null,
+        TimeProvider? timeProvider = null)
+    {
+        _metricController = metricController;
         _log = log ?? Console.WriteLine;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>
@@ -63,7 +75,7 @@ public sealed class SwitchProtocol
 
                 try
                 {
-                    await MetricManager.SetMetricDual(adapter.InterfaceIndex, metric);
+                    await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct);
                     _log($"[Switch] {adapter.Identifier} → metric {metric}");
                 }
                 catch (Exception ex)
@@ -86,7 +98,7 @@ public sealed class SwitchProtocol
 
         // Step 5: Hold-down cooldown — prevents rapid re-switching while OS stabilizes
         _log($"[Switch] Holding down for {cooldownMs}ms...");
-        await Task.Delay(cooldownMs, ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(cooldownMs), _timeProvider, ct);
 
         _log($"[Switch] Cooldown complete. Active group: {targetPriority}");
         OnSwitchCompleted?.Invoke(targetGroup);

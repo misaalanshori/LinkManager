@@ -10,13 +10,16 @@ namespace LinkManager.Engine;
 /// </summary>
 public sealed class HealthEvaluator
 {
+    private readonly TimeProvider _timeProvider;
+
     public int FailThreshold { get; private set; }
     public int RestoreThreshold { get; private set; }
 
-    public HealthEvaluator(int failThreshold, int restoreThreshold)
+    public HealthEvaluator(int failThreshold, int restoreThreshold, TimeProvider? timeProvider = null)
     {
         FailThreshold = failThreshold;
         RestoreThreshold = restoreThreshold;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>
@@ -41,7 +44,7 @@ public sealed class HealthEvaluator
         if (probeSuccess)
         {
             adapter.ConsecutiveFailures = 0;
-            var now = DateTimeOffset.UtcNow;
+            var now = _timeProvider.GetUtcNow();
 
             if (!adapter.IsHealthy)
             {

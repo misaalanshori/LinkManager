@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using LinkManager.Engine;
 
 namespace LinkManager.Network;
 
@@ -21,7 +22,7 @@ namespace LinkManager.Network;
 /// An adapter is healthy only if HTTP quorum is met.
 /// An adapter is dead if ICMP fast-fail fires OR HTTP quorum is not met.
 /// </summary>
-public sealed class ConnectivityProbe
+public sealed class ConnectivityProbe : IConnectivityProber
 {
     private readonly List<string> _icmpEndpoints;
     private readonly List<HttpProbeTarget> _httpTargets;

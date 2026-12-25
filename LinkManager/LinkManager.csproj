@@ -22,6 +22,7 @@
 		<Content Include="config.json">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		</Content>
+		<InternalsVisibleTo Include="LinkManager.Tests" />
 	</ItemGroup>
 
 </Project>

@@ -57,7 +57,14 @@ public sealed class LinkEngine : IDisposable
     private List<AdapterState> _adapters = new();
     private AppConfig _config;
 
-    private ConnectivityProbe _probe = null!;       // set by RebuildFromConfig in ctor
+    private readonly IAdapterRuntime _adapterRuntime;
+    private readonly Func<AppConfig, IConnectivityProber> _proberFactory;
+    private readonly IMetricController _metricController;
+    private readonly Func<INetworkChangeSource> _networkChangeSourceFactory;
+    private readonly TimeProvider _timeProvider;
+    private readonly int _networkChangeDebounceMs;
+
+    private IConnectivityProber _probe = null!;       // set by RebuildFromConfig in ctor
     private HealthEvaluator _healthEvaluator = null!; // set by RebuildFromConfig in ctor
     private SwitchProtocol _switchProtocol = null!;   // set by RebuildFromConfig in ctor
     private HookRunner _hookRunner = null!;            // set by RebuildFromConfig in ctor
@@ -69,8 +76,8 @@ public sealed class LinkEngine : IDisposable
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly object _networkEventLock = new();
     private System.Threading.Timer? _networkDebounceTimer;
+    private INetworkChangeSource? _networkChangeSource;
     private bool _networkEventsSubscribed;
-    private const int NetworkChangeDebounceMs = 500;
 
     // Signal ForceReevaluate to the loop
     private volatile bool _forceReevaluate;
@@ -78,7 +85,39 @@ public sealed class LinkEngine : IDisposable
     // ── Constructor ───────────────────────────────────────────────────────────
 
     public LinkEngine(AppConfig config)
+        : this(
+            config,
+            DefaultAdapterRuntime.Instance,
+            null,
+            DefaultMetricController.Instance,
+            () => new SystemNetworkChangeSource(),
+            TimeProvider.System,
+            500)
     {
+    }
+
+    internal LinkEngine(
+        AppConfig config,
+        IAdapterRuntime adapterRuntime,
+        Func<AppConfig, IConnectivityProber>? proberFactory,
+        IMetricController metricController,
+        Func<INetworkChangeSource> networkChangeSourceFactory,
+        TimeProvider? timeProvider = null,
+        int networkChangeDebounceMs = 500)
+    {
+        _adapterRuntime = adapterRuntime;
+        _proberFactory = proberFactory ?? (cfg => new ConnectivityProbe(
+            cfg.TestEndpoints,
+            cfg.HttpTestEndpoints,
+            cfg.ProbeTimeoutMs,
+            cfg.ProbeQuorum,
+            cfg.EnableIcmpProbe,
+            Log));
+        _metricController = metricController;
+        _networkChangeSourceFactory = networkChangeSourceFactory;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _networkChangeDebounceMs = networkChangeDebounceMs;
+
         _config = config;
         RebuildFromConfig(config);
     }
@@ -92,8 +131,8 @@ public sealed class LinkEngine : IDisposable
         {
             if (!_networkEventsSubscribed)
             {
-                NetworkChange.NetworkAddressChanged += OnNetworkChanged;
-                NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+                _networkChangeSource = _networkChangeSourceFactory();
+                _networkChangeSource.NetworkChanged += OnNetworkChanged;
                 _networkEventsSubscribed = true;
             }
         }
@@ -112,8 +151,12 @@ public sealed class LinkEngine : IDisposable
         {
             if (_networkEventsSubscribed)
             {
-                NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
-                NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+                if (_networkChangeSource != null)
+                {
+                    _networkChangeSource.NetworkChanged -= OnNetworkChanged;
+                    _networkChangeSource.Dispose();
+                    _networkChangeSource = null;
+                }
                 _networkEventsSubscribed = false;
             }
 
@@ -182,12 +225,12 @@ public sealed class LinkEngine : IDisposable
                 // ── Step 1: Resolve all adapters from live OS state ──────────
                 foreach (var adapter in _adapters)
                 {
-                    var iface = AdapterResolver.ResolveInterface(adapter.Identifier);
-                    adapter.CurrentIp = AdapterResolver.ResolveIp(adapter.Identifier, iface);
-                    adapter.IsPresent = adapter.CurrentIp != null;
-                    adapter.InterfaceIndex = AdapterResolver.GetIpv4InterfaceIndex(iface);
-                    adapter.InterfaceName = iface?.Name;
-                    adapter.DnsServers = AdapterResolver.GetIpv4DnsServers(iface);
+                    var info = _adapterRuntime.Resolve(adapter.Identifier);
+                    adapter.CurrentIp = info.CurrentIp;
+                    adapter.IsPresent = info.CurrentIp != null;
+                    adapter.InterfaceIndex = info.InterfaceIndex;
+                    adapter.InterfaceName = info.InterfaceName;
+                    adapter.DnsServers = info.DnsServers;
                 }
 
                 // ── Step 2: Probe present adapters in parallel ───────────────
@@ -256,7 +299,8 @@ public sealed class LinkEngine : IDisposable
                             a.IsActive = false;
                             if (a.InterfaceIndex >= 0)
                             {
-                                try { await MetricManager.ResetToAutomatic(a.InterfaceIndex); }
+                                try { await _metricController.ResetToAutomatic(a.InterfaceIndex, ct); }
+                                catch (OperationCanceledException) { throw; }
                                 catch (Exception ex) { Log($"[Engine] Reset failed: {ex.Message}"); }
                             }
                         }
@@ -344,7 +388,7 @@ public sealed class LinkEngine : IDisposable
                 bool isActive = adapter.Priority == activePriority && adapter.IsHealthy;
                 adapter.IsActive = isActive;
                 int metric = isActive ? 10 : MetricManager.ComputeFallbackMetric(adapter.Priority);
-                try { await MetricManager.SetMetricDual(adapter.InterfaceIndex, metric); }
+                try { await _metricController.SetMetricDual(adapter.InterfaceIndex, metric); }
                 catch (Exception ex) { Log($"[Engine] Metric refresh failed for {adapter.Identifier}: {ex.Message}"); }
             });
         await Task.WhenAll(tasks);
@@ -361,18 +405,12 @@ public sealed class LinkEngine : IDisposable
             Priority = c.Priority
         }).ToList();
 
-        _probe = new ConnectivityProbe(
-            config.TestEndpoints,
-            config.HttpTestEndpoints,
-            config.ProbeTimeoutMs,
-            config.ProbeQuorum,
-            config.EnableIcmpProbe,
-            Log);
+        _probe = _proberFactory(config);
 
-        _healthEvaluator = new HealthEvaluator(config.FailThreshold, config.RestoreThreshold);
+        _healthEvaluator = new HealthEvaluator(config.FailThreshold, config.RestoreThreshold, _timeProvider);
         _hookRunner = new HookRunner(config.Hooks, Log);
 
-        _switchProtocol = new SwitchProtocol(Log);
+        _switchProtocol = new SwitchProtocol(_metricController, Log, _timeProvider);
         _switchProtocol.OnSwitchStarted += group => OnSwitchStarted?.Invoke(group);
         _switchProtocol.OnSwitchCompleted += group => OnSwitchCompleted?.Invoke(group);
 
@@ -398,7 +436,7 @@ public sealed class LinkEngine : IDisposable
         }
     }
 
-    private void OnNetworkChanged(object? sender, EventArgs e)
+    private void OnNetworkChanged()
     {
         lock (_networkEventLock)
         {
@@ -407,7 +445,7 @@ public sealed class LinkEngine : IDisposable
             _networkDebounceTimer = new System.Threading.Timer(
                 OnNetworkChangeDebounced,
                 null,
-                NetworkChangeDebounceMs,
+                _networkChangeDebounceMs,
                 Timeout.Infinite);
         }
     }
@@ -438,14 +476,12 @@ public sealed class LinkEngine : IDisposable
         var adapters = _adapters;
         foreach (var adapter in adapters)
         {
-            var iface = AdapterResolver.ResolveInterface(adapter.Identifier);
-            var ip = AdapterResolver.ResolveIp(adapter.Identifier, iface);
-            bool isPresent = ip != null;
-            int ifIndex = AdapterResolver.GetIpv4InterfaceIndex(iface);
+            var info = _adapterRuntime.Resolve(adapter.Identifier);
+            bool isPresent = info.CurrentIp != null;
 
             if (isPresent != adapter.IsPresent ||
-                !string.Equals(ip, adapter.CurrentIp, StringComparison.Ordinal) ||
-                ifIndex != adapter.InterfaceIndex)
+                !string.Equals(info.CurrentIp, adapter.CurrentIp, StringComparison.Ordinal) ||
+                info.InterfaceIndex != adapter.InterfaceIndex)
             {
                 Log("[Engine] Configured adapter change detected — re-evaluating.");
                 SignalWake();
