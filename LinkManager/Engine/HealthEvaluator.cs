@@ -23,7 +23,11 @@ public sealed class HealthEvaluator
     /// Updates the adapter's health tracking based on the latest probe result.
     /// </summary>
     /// <returns>True if <see cref="AdapterState.IsHealthy"/> changed this call.</returns>
-    public bool Evaluate(AdapterState adapter, bool probeSuccess)
+    public bool Evaluate(
+        AdapterState adapter,
+        bool probeSuccess,
+        int? restoreThresholdOverride = null,
+        TimeSpan? minSuccessInterval = null)
     {
         // Adapter is physically absent — force unhealthy immediately, no hysteresis
         if (!adapter.IsPresent)
@@ -36,19 +40,39 @@ public sealed class HealthEvaluator
 
         if (probeSuccess)
         {
-            adapter.ConsecutiveSuccesses++;
             adapter.ConsecutiveFailures = 0;
+            var now = DateTimeOffset.UtcNow;
 
-            if (!adapter.IsHealthy && adapter.ConsecutiveSuccesses >= RestoreThreshold)
+            if (!adapter.IsHealthy)
             {
-                adapter.IsHealthy = true;
-                return true; // CHANGED: unhealthy → healthy
+                bool canCount = adapter.ConsecutiveSuccesses == 0
+                    || minSuccessInterval == null
+                    || (now - adapter.LastSuccessCountedAtUtc) >= minSuccessInterval.Value;
+
+                if (canCount)
+                {
+                    adapter.ConsecutiveSuccesses++;
+                    adapter.LastSuccessCountedAtUtc = now;
+                }
+
+                int effectiveThreshold = Math.Max(1, restoreThresholdOverride ?? RestoreThreshold);
+                if (adapter.ConsecutiveSuccesses >= effectiveThreshold)
+                {
+                    adapter.IsHealthy = true;
+                    return true; // CHANGED: unhealthy → healthy
+                }
+            }
+            else
+            {
+                adapter.ConsecutiveSuccesses++;
+                adapter.LastSuccessCountedAtUtc = now;
             }
         }
         else
         {
             adapter.ConsecutiveFailures++;
             adapter.ConsecutiveSuccesses = 0;
+            adapter.LastSuccessCountedAtUtc = DateTimeOffset.MinValue;
 
             if (adapter.IsHealthy && adapter.ConsecutiveFailures >= FailThreshold)
             {

@@ -66,6 +66,11 @@ public sealed class AdapterState
     /// </summary>
     public int ConsecutiveFailures { get; set; }
 
+    /// <summary>
+    /// Timestamp (UTC) of the last counted probe success (used to enforce anti-flap spacing while online).
+    /// </summary>
+    public DateTimeOffset LastSuccessCountedAtUtc { get; set; } = DateTimeOffset.MinValue;
+
     // ── Display ──────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -83,6 +88,7 @@ public sealed class AdapterState
     {
         ConsecutiveSuccesses = 0;
         ConsecutiveFailures = 0;
+        LastSuccessCountedAtUtc = DateTimeOffset.MinValue;
     }
 
     public override string ToString() =>

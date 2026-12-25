@@ -47,6 +47,12 @@ public sealed class AppConfig
     public int PollIntervalMs { get; set; } = 5000;
 
     /// <summary>
+    /// Faster probe interval used while all adapters are dead (ActiveGroupPriority == -1).
+    /// There is no active connection to protect from flapping while fully offline.
+    /// </summary>
+    public int OfflinePollIntervalMs { get; set; } = 1500;
+
+    /// <summary>
     /// Hold-down timer after a group switch. Prevents rapid re-switching while
     /// the OS flushes DNS, TCP connections drop, and services like Tailscale restart.
     /// </summary>
@@ -64,6 +70,13 @@ public sealed class AppConfig
     /// Asymmetrically higher than FailThreshold to prevent route flapping.
     /// </summary>
     public int RestoreThreshold { get; set; } = 5;
+
+    /// <summary>
+    /// Consecutive quorum-validated successes required to recover when ALL adapters are dead.
+    /// Lower than RestoreThreshold so recovery from a full outage takes seconds while still
+    /// requiring 2 independent probe passes.
+    /// </summary>
+    public int OfflineRestoreThreshold { get; set; } = 2;
 
     /// <summary>Timeout in ms for each individual ICMP or HTTP probe attempt.</summary>
     public int ProbeTimeoutMs { get; set; } = 2000;

@@ -181,12 +181,20 @@ public sealed class LinkEngine : IDisposable
                     _healthEvaluator.UpdateThresholds(1, 1);
                 }
 
+                bool isAllDead = ActiveGroupPriority < 0;
+                int? restoreOverride = (!bootstrap && isAllDead)
+                    ? Math.Clamp(_config.OfflineRestoreThreshold, 1, Math.Max(1, _config.RestoreThreshold))
+                    : null;
+                TimeSpan? minSuccessSpacing = (!bootstrap && !isAllDead)
+                    ? TimeSpan.FromMilliseconds(_config.PollIntervalMs * 0.75)
+                    : null;
+
                 bool anyChanged = false;
                 foreach (var (adapter, success) in results)
-                    anyChanged |= _healthEvaluator.Evaluate(adapter, success);
+                    anyChanged |= _healthEvaluator.Evaluate(adapter, success, restoreOverride, minSuccessSpacing);
 
                 foreach (var absent in _adapters.Where(a => !a.IsPresent))
-                    anyChanged |= _healthEvaluator.Evaluate(absent, false);
+                    anyChanged |= _healthEvaluator.Evaluate(absent, false, restoreOverride, minSuccessSpacing);
 
                 if (bootstrap)
                 {
@@ -267,7 +275,11 @@ public sealed class LinkEngine : IDisposable
                     continue;
                 }
 
-                await Task.Delay(_config.PollIntervalMs, ct);
+                int delayMs = ActiveGroupPriority < 0
+                    ? Math.Clamp(_config.OfflinePollIntervalMs, 500, Math.Max(500, _config.PollIntervalMs))
+                    : _config.PollIntervalMs;
+
+                await Task.Delay(delayMs, ct);
             }
             catch (OperationCanceledException)
             {

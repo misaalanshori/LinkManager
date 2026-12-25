@@ -29,9 +29,11 @@
     "http://nmcheck.gnome.org/check_network_status.txt"
   ],
   "pollIntervalMs": 5000,
+  "offlinePollIntervalMs": 1500,
   "switchCooldownMs": 15000,
   "failThreshold": 3,
   "restoreThreshold": 5,
+  "offlineRestoreThreshold": 2,
   "probeTimeoutMs": 2000,
   "probeQuorum": 2,
   "enableIcmpProbe": true,
