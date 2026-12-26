@@ -65,6 +65,9 @@ public sealed class SwitchProtocol
         // Step 2: Set metrics
         // Active group → ActiveMetric (10) + normalize RouteMetric=0 (all healthy members load-balance)
         // All other present adapters → wide fallback metric (1000 + priority * 100)
+        foreach (var absent in allAdapters.Where(a => a.InterfaceIndex < 0))
+            absent.AppliedMetric = null;
+
         var metricTasks = allAdapters
             .Where(a => a.InterfaceIndex >= 0)
             .Select(async adapter =>
@@ -77,6 +80,7 @@ public sealed class SwitchProtocol
                 try
                 {
                     await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct);
+                    adapter.AppliedMetric = metric;
                     _log($"[Switch] {adapter.Identifier} → metric {metric}");
                 }
                 catch (OperationCanceledException)

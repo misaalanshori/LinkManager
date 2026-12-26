@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.NetworkInformation;
 using LinkManager.Configuration;
 using LinkManager.Hooks;
@@ -70,6 +71,27 @@ public sealed class LinkEngine : IDisposable
     /// </summary>
     public bool IsPaused => Volatile.Read(ref _isPaused) == 1;
 
+    /// <summary>UTC timestamp of the most recent completed poll tick.</summary>
+    public DateTimeOffset? LastPollAtUtc { get; private set; }
+
+    /// <summary>UTC timestamp of the most recent committed group switch.</summary>
+    public DateTimeOffset? LastSwitchAtUtc { get; private set; }
+
+    public int FailThreshold => _config.FailThreshold;
+    public int RestoreThreshold => _config.RestoreThreshold;
+    public int OfflineRestoreThreshold => _config.OfflineRestoreThreshold;
+    public int PollIntervalMs => _config.PollIntervalMs;
+    public int OfflinePollIntervalMs => _config.OfflinePollIntervalMs;
+
+    /// <summary>
+    /// Returns a thread-safe snapshot of up to the 20 most recent timestamped log lines.
+    /// </summary>
+    public IReadOnlyList<string> GetRecentLogs()
+    {
+        lock (_logLock)
+            return _recentLogs.ToList();
+    }
+
     // ── Private fields ────────────────────────────────────────────────────────
 
     private List<AdapterState> _adapters = new();
@@ -98,6 +120,10 @@ public sealed class LinkEngine : IDisposable
     private System.Threading.Timer? _networkDebounceTimer;
     private INetworkChangeSource? _networkChangeSource;
     private bool _networkEventsSubscribed;
+
+    private readonly object _logLock = new();
+    private readonly Queue<string> _recentLogs = new();
+    private const int MaxRecentLogs = 20;
 
     // Signal ForceReevaluate and post-pause counter reset safely to the loop thread
     private int _isPaused;
@@ -366,17 +392,29 @@ public sealed class LinkEngine : IDisposable
                     {
                         displayChanged = true;
                     }
+
+                    if (!adapter.IsPresent)
+                    {
+                        adapter.AppliedMetric = null;
+                        adapter.LastProbeDurationMs = null;
+                        adapter.LastProbeSucceeded = null;
+                    }
                 }
 
                 // ── Step 2: Probe present adapters in parallel ───────────────
                 var presentAdapters = _adapters.Where(a => a.IsPresent).ToList();
                 var probeTasks = presentAdapters.Select(async adapter =>
                 {
+                    var sw = Stopwatch.StartNew();
                     bool result = await _probe.CheckConnectivity(
                         adapter.CurrentIp!,
                         adapter.InterfaceIndex,
                         adapter.DnsServers,
                         ct);
+                    sw.Stop();
+                    adapter.LastProbeDurationMs = sw.ElapsedMilliseconds;
+                    adapter.LastProbeSucceeded = result;
+                    adapter.LastProbeAtUtc = _timeProvider.GetUtcNow();
                     return (adapter, result);
                 });
                 var results = await Task.WhenAll(probeTasks);
@@ -426,6 +464,7 @@ public sealed class LinkEngine : IDisposable
                         foreach (var a in _adapters)
                         {
                             a.IsActive = false;
+                            a.AppliedMetric = null;
                             if (a.InterfaceIndex >= 0)
                             {
                                 try { await _metricController.ResetToAutomatic(a.InterfaceIndex, ct); }
@@ -453,7 +492,11 @@ public sealed class LinkEngine : IDisposable
                             _hookRunner,
                             _config.SwitchCooldownMs,
                             ct,
-                            committedPriority => ActiveGroupPriority = committedPriority);
+                            committedPriority =>
+                            {
+                                ActiveGroupPriority = committedPriority;
+                                LastSwitchAtUtc = _timeProvider.GetUtcNow();
+                            });
                     }
                     finally
                     {
@@ -469,6 +512,8 @@ public sealed class LinkEngine : IDisposable
                     // Re-apply metrics so newly appeared adapters immediately get fallback metrics.
                     await RefreshGroupMetrics(bestGroup.ToList(), ct);
                 }
+
+                LastPollAtUtc = _timeProvider.GetUtcNow();
 
                 if (anyChanged || displayChanged || _adapters.Any(a => a.IsPresent && !a.IsHealthy && a.ConsecutiveFailures != prevFailures[a]))
                     OnStateChanged?.Invoke();
@@ -507,6 +552,8 @@ public sealed class LinkEngine : IDisposable
         foreach (var adapter in _adapters)
         {
             adapter.IsActive = adapter.Priority == activePriority && adapter.IsHealthy && adapter.IsPresent;
+            if (adapter.InterfaceIndex < 0)
+                adapter.AppliedMetric = null;
         }
 
         var tasks = _adapters
@@ -516,7 +563,11 @@ public sealed class LinkEngine : IDisposable
                 int metric = adapter.IsActive
                     ? MetricManager.ActiveMetric
                     : MetricManager.ComputeFallbackMetric(adapter.Priority);
-                try { await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct); }
+                try
+                {
+                    await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct);
+                    adapter.AppliedMetric = metric;
+                }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { Log($"[Engine] Metric refresh failed for {adapter.Identifier}: {ex.Message}"); }
 
@@ -561,6 +612,8 @@ public sealed class LinkEngine : IDisposable
 
         PrimaryGroupPriority = _adapters.Count > 0 ? _adapters.Min(a => a.Priority) : 0;
         ActiveGroupPriority = -1;
+        LastPollAtUtc = null;
+        LastSwitchAtUtc = null;
         IsCoolingDown = false;
         Interlocked.Exchange(ref _forceReevaluateFlag, 0);
         Interlocked.Exchange(ref _resetCountersFlag, 0);
@@ -637,7 +690,17 @@ public sealed class LinkEngine : IDisposable
         }
     }
 
-    private void Log(string message) => OnLog?.Invoke(message);
+    private void Log(string message)
+    {
+        var stamped = $"[{_timeProvider.GetLocalNow():HH:mm:ss}] {message}";
+        lock (_logLock)
+        {
+            _recentLogs.Enqueue(stamped);
+            while (_recentLogs.Count > MaxRecentLogs)
+                _recentLogs.Dequeue();
+        }
+        OnLog?.Invoke(message);
+    }
 
     // ── IDisposable ───────────────────────────────────────────────────────────
 

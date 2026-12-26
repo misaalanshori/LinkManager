@@ -7,7 +7,7 @@ namespace LinkManager.UI;
 
 /// <summary>
 /// Manages the system tray NotifyIcon, dynamic tooltip, icon color,
-/// and context menu. Observes the LinkEngine via events.
+/// and detailed context menu. Observes the LinkEngine via events.
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
@@ -16,6 +16,7 @@ public sealed class TrayIcon : IDisposable
     private readonly ToastNotifier _toastNotifier;
     private readonly ContextMenuStrip _menu;
     private readonly SynchronizationContext _syncContext;
+    private readonly Font _boldFont;
     private AppConfig _config;
     private bool _suppressMenuEvents;
     private bool _autoStartBusy;
@@ -26,11 +27,18 @@ public sealed class TrayIcon : IDisposable
     private readonly Action<AppConfig> _onConfigReloaded;
     private readonly Action<IReadOnlyList<AdapterState>> _onSwitchCompleted;
 
-    // Menu item references for toggling
+    // Static menu item references
+    private ToolStripMenuItem _statusItem = null!;
+    private ToolStripMenuItem _metaItem = null!;
+    private ToolStripMenuItem _adaptersHeaderItem = null!;
+    private ToolStripMenuItem _recentEventsItem = null!;
+    private ToolStripMenuItem _forceItem = null!;
     private ToolStripMenuItem _pauseItem = null!;
     private ToolStripMenuItem _notificationsItem = null!;
     private ToolStripMenuItem _autoStartItem = null!;
-    private ToolStripMenuItem _statusItem = null!;
+
+    // Dynamic adapter rows inserted immediately after _adaptersHeaderItem
+    private readonly List<ToolStripItem> _adapterMenuItems = new();
 
     // Tracks which icons we've created so we can dispose them
     private Icon? _currentIcon;
@@ -39,6 +47,7 @@ public sealed class TrayIcon : IDisposable
     {
         _engine = engine;
         _config = config;
+        _boldFont = new Font(SystemFonts.MenuFont!, FontStyle.Bold);
 
         // Tray-only apps don't create a Form, so WinForms never auto-installs
         // WindowsFormsSynchronizationContext. We install it explicitly here on
@@ -49,6 +58,7 @@ public sealed class TrayIcon : IDisposable
 
         _notifyIcon = new NotifyIcon { Visible = true, Text = "LinkManager" };
         _menu = BuildContextMenu();
+        _menu.Opening += (_, _) => UpdateMenuDetails();
         _notifyIcon.ContextMenuStrip = _menu;
 
         _toastNotifier = new ToastNotifier(_notifyIcon, () => _config.EnableNotifications);
@@ -69,6 +79,7 @@ public sealed class TrayIcon : IDisposable
 
         // Initial display
         UpdateDisplay();
+        UpdateMenuDetails();
     }
 
     // ── Context menu builder ──────────────────────────────────────────────────
@@ -77,19 +88,45 @@ public sealed class TrayIcon : IDisposable
     {
         var menu = new ContextMenuStrip();
 
-        // Status label (disabled, updated dynamically)
+        // Status header + metadata
         _statusItem = new ToolStripMenuItem("Status: Initializing...")
         {
             Enabled = false,
-            Font = new Font(SystemFonts.MenuFont!, FontStyle.Bold)
+            Font = _boldFont
         };
         menu.Items.Add(_statusItem);
+
+        _metaItem = new ToolStripMenuItem("Poll: initializing...")
+        {
+            Enabled = false
+        };
+        menu.Items.Add(_metaItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        // Adapters section (dynamic rows inserted directly after header on Opening)
+        _adaptersHeaderItem = new ToolStripMenuItem("Adapters (hover for details)")
+        {
+            Enabled = false,
+            Font = _boldFont
+        };
+        menu.Items.Add(_adaptersHeaderItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        // Recent Events submenu
+        _recentEventsItem = new ToolStripMenuItem("Recent Events");
+        menu.Items.Add(_recentEventsItem);
+
+        // Copy Diagnostics
+        var copyDiagItem = new ToolStripMenuItem("Copy Diagnostics");
+        copyDiagItem.Click += OnCopyDiagnosticsClicked;
+        menu.Items.Add(copyDiagItem);
+
         menu.Items.Add(new ToolStripSeparator());
 
         // Force Re-evaluate
-        var forceItem = new ToolStripMenuItem("Force Re-evaluate");
-        forceItem.Click += (_, _) => _engine.ForceReevaluate();
-        menu.Items.Add(forceItem);
+        _forceItem = new ToolStripMenuItem("Force Re-evaluate");
+        _forceItem.Click += (_, _) => _engine.ForceReevaluate();
+        menu.Items.Add(_forceItem);
 
         // Pause / Resume
         _pauseItem = new ToolStripMenuItem("Pause Auto-Fallback");
@@ -167,8 +204,82 @@ public sealed class TrayIcon : IDisposable
         if (_disposed) return;
         UpdateIcon();
         UpdateTooltip();
-        UpdateStatusLabel();
+        UpdateHeaderItems(DateTimeOffset.UtcNow);
+    }
+
+    private void UpdateHeaderItems(DateTimeOffset nowUtc)
+    {
+        _statusItem.Text = TrayStatusFormatter.EscapeMnemonic(TrayStatusFormatter.FormatStatusSummary(_engine));
+        _metaItem.Text = TrayStatusFormatter.EscapeMnemonic(TrayStatusFormatter.FormatMetaSummary(_engine, nowUtc));
         _pauseItem.Text = _engine.IsPaused ? "Resume Auto-Fallback" : "Pause Auto-Fallback";
+        _forceItem.Enabled = !_engine.IsPaused;
+    }
+
+    /// <summary>
+    /// Rebuilds the dynamic adapter rows (with hover detail submenus) and Recent Events submenu.
+    /// Called only on ContextMenuStrip.Opening so hovering submenus never tears down active items.
+    /// </summary>
+    private void UpdateMenuDetails()
+    {
+        if (_disposed) return;
+        var nowUtc = DateTimeOffset.UtcNow;
+
+        UpdateHeaderItems(nowUtc);
+
+        // Clear and dispose previous dynamic adapter rows
+        foreach (var item in _adapterMenuItems)
+        {
+            _menu.Items.Remove(item);
+            DisposeToolStripItem(item);
+        }
+        _adapterMenuItems.Clear();
+
+        int insertIndex = _menu.Items.IndexOf(_adaptersHeaderItem) + 1;
+        var adapters = _engine.Adapters.OrderBy(a => a.Priority).ToList();
+
+        if (adapters.Count == 0)
+        {
+            var emptyItem = new ToolStripMenuItem("(No adapters configured)") { Enabled = false };
+            _menu.Items.Insert(insertIndex, emptyItem);
+            _adapterMenuItems.Add(emptyItem);
+        }
+        else
+        {
+            foreach (var adapter in adapters)
+            {
+                var label = TrayStatusFormatter.FormatAdapterMenuLabel(adapter, _engine);
+                var adapterItem = new ToolStripMenuItem(TrayStatusFormatter.EscapeMnemonic(label));
+
+                foreach (var detailLine in TrayStatusFormatter.FormatAdapterDetailLines(adapter, _engine, nowUtc))
+                {
+                    adapterItem.DropDownItems.Add(new ToolStripMenuItem(TrayStatusFormatter.EscapeMnemonic(detailLine))
+                    {
+                        Enabled = false
+                    });
+                }
+
+                _menu.Items.Insert(insertIndex++, adapterItem);
+                _adapterMenuItems.Add(adapterItem);
+            }
+        }
+
+        // Rebuild Recent Events submenu (newest first)
+        ClearAndDisposeDropDownItems(_recentEventsItem);
+        var logs = _engine.GetRecentLogs();
+        if (logs.Count == 0)
+        {
+            _recentEventsItem.DropDownItems.Add(new ToolStripMenuItem("(No events yet)") { Enabled = false });
+        }
+        else
+        {
+            for (int i = logs.Count - 1; i >= 0; i--)
+            {
+                _recentEventsItem.DropDownItems.Add(new ToolStripMenuItem(TrayStatusFormatter.EscapeMnemonic(logs[i]))
+                {
+                    Enabled = false
+                });
+            }
+        }
     }
 
     private void UpdateIcon()
@@ -216,18 +327,6 @@ public sealed class TrayIcon : IDisposable
         _notifyIcon.Text = tooltip;
     }
 
-    private void UpdateStatusLabel()
-    {
-        if (_engine.IsPaused)
-            _statusItem.Text = "Status: Paused";
-        else if (_engine.IsCoolingDown)
-            _statusItem.Text = "Status: Switching...";
-        else if (_engine.ActiveGroupPriority < 0)
-            _statusItem.Text = "Status: ⚠ No Internet";
-        else
-            _statusItem.Text = $"Status: ✓ Active (Group {_engine.ActiveGroupPriority})";
-    }
-
     private IconRenderer.SystemState DetermineSystemState()
         => ComputeSystemState(
             _engine.IsPaused,
@@ -249,6 +348,21 @@ public sealed class TrayIcon : IDisposable
     }
 
     // ── Menu event handlers ───────────────────────────────────────────────────
+
+    private void OnCopyDiagnosticsClicked(object? sender, EventArgs e)
+    {
+        try
+        {
+            var report = TrayStatusFormatter.FormatDiagnosticsReport(_engine, DateTimeOffset.UtcNow);
+            Clipboard.SetText(report);
+            _toastNotifier.Notify("LinkManager", "Diagnostics copied to clipboard.");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to copy diagnostics:\n{ex.Message}",
+                "LinkManager", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
 
     private void OnPauseClicked(object? sender, EventArgs e)
     {
@@ -324,6 +438,21 @@ public sealed class TrayIcon : IDisposable
     private static string TruncateName(string name, int max) =>
         name.Length <= max ? name : name[..(max - 1)] + "…";
 
+    private static void ClearAndDisposeDropDownItems(ToolStripMenuItem parent)
+    {
+        var items = parent.DropDownItems.Cast<ToolStripItem>().ToList();
+        parent.DropDownItems.Clear();
+        foreach (var item in items)
+            DisposeToolStripItem(item);
+    }
+
+    private static void DisposeToolStripItem(ToolStripItem item)
+    {
+        if (item is ToolStripMenuItem menuItem)
+            ClearAndDisposeDropDownItems(menuItem);
+        item.Dispose();
+    }
+
     /// <summary>
     /// Marshals action to the UI thread using the captured SynchronizationContext.
     /// Safe to call from any background thread or timer callback.
@@ -356,9 +485,15 @@ public sealed class TrayIcon : IDisposable
         _engine.OnConfigReloaded -= _onConfigReloaded;
         _engine.OnSwitchCompleted -= _onSwitchCompleted;
 
+        foreach (var item in _adapterMenuItems)
+            DisposeToolStripItem(item);
+        _adapterMenuItems.Clear();
+        ClearAndDisposeDropDownItems(_recentEventsItem);
+
         _notifyIcon.Visible = false;
         _currentIcon?.Dispose();
         _notifyIcon.Dispose();
         _menu.Dispose();
+        _boldFont.Dispose();
     }
 }

@@ -84,6 +84,26 @@ public sealed class AdapterState
     /// </summary>
     public bool IsActive { get; set; }
 
+    /// <summary>
+    /// Last interface metric applied by LinkManager (e.g., 10, 1100), or null when automatic/unplugged.
+    /// </summary>
+    public int? AppliedMetric { get; set; }
+
+    /// <summary>
+    /// Duration in milliseconds of the last connectivity probe attempt.
+    /// </summary>
+    public long? LastProbeDurationMs { get; set; }
+
+    /// <summary>
+    /// Result of the most recent connectivity probe attempt, or null if not yet probed.
+    /// </summary>
+    public bool? LastProbeSucceeded { get; set; }
+
+    /// <summary>
+    /// UTC timestamp of the most recent connectivity probe attempt.
+    /// </summary>
+    public DateTimeOffset? LastProbeAtUtc { get; set; }
+
     // ── Methods ──────────────────────────────────────────────────────────────
 
     /// <summary>
