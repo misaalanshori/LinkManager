@@ -43,6 +43,11 @@ public sealed class AdapterState
     public IReadOnlyList<IPAddress> DnsServers { get; set; } = Array.Empty<IPAddress>();
 
     /// <summary>
+    /// First usable IPv4 default gateway assigned to this adapter, or null if none.
+    /// </summary>
+    public string? DefaultGateway { get; set; }
+
+    /// <summary>
     /// True if the adapter currently exists in the OS and has an IPv4 address.
     /// False if unplugged, disabled, or still negotiating DHCP.
     /// </summary>

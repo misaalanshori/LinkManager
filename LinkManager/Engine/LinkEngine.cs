@@ -336,12 +336,14 @@ public sealed class LinkEngine : IDisposable
 
                 // ── Step 1: Resolve all adapters from live OS state ──────────
                 bool displayChanged = false;
+                bool adapterTopologyChanged = false;
                 var prevFailures = new Dictionary<AdapterState, int>(_adapters.Count);
                 foreach (var adapter in _adapters)
                 {
                     bool prevPresent = adapter.IsPresent;
                     string? prevIp = adapter.CurrentIp;
                     string? prevName = adapter.InterfaceName;
+                    int prevInterfaceIndex = adapter.InterfaceIndex;
                     prevFailures[adapter] = adapter.ConsecutiveFailures;
 
                     var info = _adapterRuntime.Resolve(adapter.Identifier);
@@ -350,6 +352,13 @@ public sealed class LinkEngine : IDisposable
                     adapter.InterfaceIndex = info.InterfaceIndex;
                     adapter.InterfaceName = info.InterfaceName;
                     adapter.DnsServers = info.DnsServers;
+                    adapter.DefaultGateway = info.DefaultGateway;
+
+                    if ((!prevPresent && adapter.IsPresent) ||
+                        (adapter.InterfaceIndex >= 0 && adapter.InterfaceIndex != prevInterfaceIndex))
+                    {
+                        adapterTopologyChanged = true;
+                    }
 
                     if (adapter.IsPresent != prevPresent ||
                         !string.Equals(adapter.CurrentIp, prevIp, StringComparison.Ordinal) ||
@@ -453,11 +462,11 @@ public sealed class LinkEngine : IDisposable
 
                     anyChanged = true;
                 }
-                // ── Step 7: Within-group member change (load-balance refresh) ─
-                else if (anyChanged)
+                // ── Step 7: Within-group member or topology change refresh ───
+                else if (anyChanged || adapterTopologyChanged)
                 {
-                    // Same group, but membership may have changed (e.g., one member died/recovered)
-                    // Re-apply metrics without firing a full switch
+                    // Same group, but membership changed or a backup adapter was plugged in / re-enumerated.
+                    // Re-apply metrics so newly appeared adapters immediately get fallback metrics.
                     await RefreshGroupMetrics(bestGroup.ToList(), ct);
                 }
 
@@ -504,10 +513,28 @@ public sealed class LinkEngine : IDisposable
             .Where(a => a.InterfaceIndex >= 0)
             .Select(async adapter =>
             {
-                int metric = adapter.IsActive ? 10 : MetricManager.ComputeFallbackMetric(adapter.Priority);
+                int metric = adapter.IsActive
+                    ? MetricManager.ActiveMetric
+                    : MetricManager.ComputeFallbackMetric(adapter.Priority);
                 try { await _metricController.SetMetricDual(adapter.InterfaceIndex, metric, ct); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { Log($"[Engine] Metric refresh failed for {adapter.Identifier}: {ex.Message}"); }
+
+                if (adapter.IsActive && !string.IsNullOrWhiteSpace(adapter.DefaultGateway))
+                {
+                    try
+                    {
+                        await _metricController.NormalizeDefaultRouteMetric(
+                            adapter.InterfaceIndex,
+                            adapter.DefaultGateway,
+                            ct);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        Log($"[Engine] Route metric normalize failed for {adapter.Identifier}: {ex.Message}");
+                    }
+                }
             });
         await Task.WhenAll(tasks);
     }

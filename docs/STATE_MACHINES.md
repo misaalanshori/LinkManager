@@ -1,6 +1,6 @@
 # LinkManager State Machines & Correctness Audit
 
-> **Status:** All confirmed issues (Issues 1–4) and production hardening fixes are complete and covered by 24 xUnit regression tests in `LinkManager.Tests`.
+> **Status:** All confirmed issues (Issues 1–4), production hardening fixes, and default-route effective-metric tie fixes are complete and covered by 27 xUnit regression tests in `LinkManager.Tests`.
 
 This document catalogs every **explicit** and **implicit** state machine in `LinkManager`, including states, invariants, transition tables, Mermaid diagrams, confirmed bugs found during the audit, fixes applied, and regression tests verifying each invariant.
 
@@ -175,6 +175,8 @@ Executed by `SwitchProtocol.Execute(..., ct, onCommitted)` when `bestGroup.Key !
 - **INV-4.2:** `IsCoolingDown` is always cleared in `finally`.
 - **INV-4.3:** Cancellation stops metric updates, running hook child processes, and cooldown promptly.
 - **INV-4.4:** Each `ProcessHook` enforces `HookTimeoutMs` (default `30000ms`, clamped `>= 1000ms`), killing hung process trees on timeout without crashing or stalling failover; `MetricManager.RunNetsh` drains both stdout and stderr concurrently before waiting for exit.
+- **INV-4.5:** Active adapters use `InterfaceMetric = 10` and best-effort `RouteMetric = 0` normalization (`store=active`) on their IPv4 default gateway; inactive/fallback adapters use `1000 + priority * 100` (clamped `[1000, 9999]`), preventing effective-metric ties (`RouteMetric + InterfaceMetric`).
+- **INV-4.6:** Newly plugged-in or re-enumerated adapters (new `InterfaceIndex`) trigger `RefreshGroupMetrics` immediately even while the active group stays unchanged and before `RestoreThreshold` elapses.
 
 ### Transition Table
 
@@ -182,7 +184,7 @@ Executed by `SwitchProtocol.Execute(..., ct, onCommitted)` when `bestGroup.Key !
 |---|---|---|
 | Pre | `LinkEngine` sets `IsCoolingDown = true` and notifies UI (keeps prior `ActiveGroupPriority`) | `try/finally` clears `IsCoolingDown` |
 | 1 | `OnSwitchStarted?.Invoke(targetGroup)` | — |
-| 2 | `IMetricController.SetMetricDual(..., ct)` for `InterfaceIndex >= 0`; `ct.ThrowIfCancellationRequested()` | Yes (`netsh` killed on cancel) |
+| 2 | `IMetricController.SetMetricDual(..., ct)` (`10` active / `1000+` fallback) + best-effort `NormalizeDefaultRouteMetric(..., ct)` on active adapters; `ct.ThrowIfCancellationRequested()` | Yes (`netsh` killed on cancel) |
 | 3 | Set `adapter.IsActive = Priority == targetPriority && IsHealthy && IsPresent`; invoke `onCommitted?.Invoke(targetPriority)` | Atomic commit |
 | 4 | `ct.ThrowIfCancellationRequested(); await hookRunner.RunAll(ct);` | Yes (`ProcessHook` killed on cancel) |
 | 5 | `await Task.Delay(TimeSpan.FromMilliseconds(cooldownMs), _timeProvider, ct)` | Yes |
@@ -232,4 +234,5 @@ Managed by `ConfigLoader.Watch(...)` / `TryLoad(...)` and `TrayIcon`.
 | **Issue 2** | P1 | Updated `IsActive` for unplugged adapters in `RefreshGroupMetrics`, replaced mutable bootstrap threshold writes with per-call `failThresholdOverride`/`restoreThresholdOverride`, and committed `ActiveGroupPriority` via `onCommitted` after metrics & flags. | `7199218` | `StateInvariantTests.LoadBalancedGroup_UnpluggingOneMember_ClearsItsIsActiveFlag`, `HealthEvaluator_BootstrapOverrides_DoNotMutateConfiguredThresholds`, `SwitchProtocol_CancelledDuringMetricUpdate_DoesNotCommitActiveGroupPriority` |
 | **Issue 3** | P1 | Made `ForceReevaluate()` single-pass and race-free on the loop thread, replaced raw `IsPaused` field writes with `SetPaused(bool)` (immediate wake + stale counter reset), and suppressed switch completion toasts while paused. | `109ecd7` | `PauseAndForceReevaluateTests.ForceReevaluate_RestoresUnhealthyAdapterInSinglePass`, `PauseAndResume_HaltsProbing_WakesImmediately_AndResetsStaleFailureCounters` |
 | **Issue 4** | P2 | Added `PrimaryGroupPriority` and `TrayIcon.ComputeSystemState`, guarded `OnAutoStartToggled` with `_autoStartBusy`, unsubscribed engine events and guarded `_disposed` in `TrayIcon`, refreshed UI on presence/IP/name/failure-count changes without unnecessary metric writes, and rejected IPv6 literals in `AdapterDnsResolver`. | `895d4b0` | `UiProjectionAndEdgeCaseTests.ComputeSystemState_UsesConfiguredPrimaryPriority`, `PresenceFlipOnUnhealthyAdapter_FiresStateChanged_WithoutMetricWrites`, `AdapterDnsResolver_HandlesIpv4AndIpv6LiteralsWithoutNetwork`, `HealthEvaluator_EnforcesMinSuccessIntervalWithTimeProvider` |
-| **Hardening** | P1 | Bypassed system proxies (`UseProxy = false`) in `ConnectivityProbe`, switched manual **Reload Config** to `TryLoad`, added per-hook `HookTimeoutMs` kill-on-timeout, added single-instance mutex in `Program.cs`, drained `netsh` stdout/stderr before wait, ignored `ForceReevaluate()` while paused, and guarded `cts.Dispose()` on uncompleted loop task. | *(current commit)* | `ProductionHardeningTests.ProcessHook_TimesOutAndKillsHungProcess_WithoutThrowing`, `ForceReevaluate_WhilePaused_DoesNotArmSinglePassOverrideOnResume`, `AppConfig_Normalize_ClampsHookTimeoutMs` |
+| **Hardening** | P1 | Bypassed system proxies (`UseProxy = false`) in `ConnectivityProbe`, switched manual **Reload Config** to `TryLoad`, added per-hook `HookTimeoutMs` kill-on-timeout, added single-instance mutex in `Program.cs`, drained `netsh` stdout/stderr before wait, ignored `ForceReevaluate()` while paused, and guarded `cts.Dispose()` on uncompleted loop task. | `54f5614` | `ProductionHardeningTests.ProcessHook_TimesOutAndKillsHungProcess_WithoutThrowing`, `ForceReevaluate_WhilePaused_DoesNotArmSinglePassOverrideOnResume`, `AppConfig_Normalize_ClampsHookTimeoutMs` |
+| **Route Metric Tie** | P0 | Raised fallback metric base from `100 + priority * 10` to `1000 + priority * 100` (clamped `[1000, 9999]`), added best-effort `NormalizeDefaultRouteMetricIpv4` (`metric=0 store=active`) for active adapters' default gateway, and triggered `RefreshGroupMetrics` immediately when an adapter is plugged in or changes `InterfaceIndex`. | *(current commit)* | `MetricRoutingTests.ComputeFallbackMetric_LeavesLargeHeadroomAboveCommonWindowsRouteMetrics`, `SwitchProtocol_SetsActiveMetricNormalizesRouteMetricAndSetsWideFallbackMetric`, `LinkEngine_NewlyPluggedInBackupAdapter_ImmediatelyReceivesFallbackMetricWhilePrimaryStaysActive` |

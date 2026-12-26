@@ -132,6 +132,32 @@ public static class AdapterResolver
     }
 
     /// <summary>
+    /// Returns the first usable IPv4 default gateway configured on an already-resolved interface,
+    /// excluding loopback, Any (0.0.0.0), and None (255.255.255.255).
+    /// </summary>
+    public static string? GetFirstIpv4Gateway(NetworkInterface? iface)
+    {
+        if (iface == null) return null;
+
+        try
+        {
+            foreach (var gw in iface.GetIPProperties().GatewayAddresses)
+            {
+                var addr = gw.Address;
+                if (addr.AddressFamily != AddressFamily.InterNetwork) continue;
+                if (IPAddress.IsLoopback(addr) || addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.None))
+                    continue;
+                return addr.ToString();
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Returns the first usable IPv4 unicast address (excluding loopback, Any, None,
     /// and APIPA 169.254.0.0/16) from an interface, or null.
     /// </summary>

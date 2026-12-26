@@ -132,9 +132,15 @@ internal sealed class FakeAdapterRuntime : IAdapterRuntime
 {
     private readonly ConcurrentDictionary<string, ResolvedAdapterInfo> _map = new(StringComparer.OrdinalIgnoreCase);
 
-    public void Set(string identifier, string? ip, int ifIndex, string? name = null, IReadOnlyList<IPAddress>? dns = null)
+    public void Set(
+        string identifier,
+        string? ip,
+        int ifIndex,
+        string? name = null,
+        IReadOnlyList<IPAddress>? dns = null,
+        string? gateway = null)
     {
-        _map[identifier] = new ResolvedAdapterInfo(ip, name ?? identifier, ifIndex, dns ?? Array.Empty<IPAddress>());
+        _map[identifier] = new ResolvedAdapterInfo(ip, name ?? identifier, ifIndex, dns ?? Array.Empty<IPAddress>(), gateway);
     }
 
     public void SetAbsent(string identifier)
@@ -175,8 +181,10 @@ internal sealed class FakeMetricController : IMetricController
 {
     public ConcurrentQueue<(int InterfaceIndex, int Metric)> SetCalls { get; } = new();
     public ConcurrentQueue<int> ResetCalls { get; } = new();
+    public ConcurrentQueue<(int InterfaceIndex, string Gateway)> NormalizeRouteCalls { get; } = new();
     public Func<int, int, CancellationToken, Task>? OnSetMetric { get; set; }
     public Func<int, CancellationToken, Task>? OnReset { get; set; }
+    public Func<int, string, CancellationToken, Task>? OnNormalizeRoute { get; set; }
 
     public async Task SetMetricDual(int interfaceIndex, int metric, CancellationToken ct = default)
     {
@@ -190,6 +198,13 @@ internal sealed class FakeMetricController : IMetricController
         ResetCalls.Enqueue(interfaceIndex);
         if (OnReset != null)
             await OnReset(interfaceIndex, ct);
+    }
+
+    public async Task NormalizeDefaultRouteMetric(int interfaceIndex, string gateway, CancellationToken ct = default)
+    {
+        NormalizeRouteCalls.Enqueue((interfaceIndex, gateway));
+        if (OnNormalizeRoute != null)
+            await OnNormalizeRoute(interfaceIndex, gateway, ct);
     }
 }
 

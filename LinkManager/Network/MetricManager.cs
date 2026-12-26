@@ -69,12 +69,30 @@ public static class MetricManager
     }
 
     /// <summary>
+    /// Interface metric assigned to active (selected) adapters.
+    /// </summary>
+    public const int ActiveMetric = 10;
+
+    /// <summary>
+    /// Normalizes the active IPv4 default route's RouteMetric to 0 (active store only) so a
+    /// stale/non-zero RouteMetric (e.g., Hyper-V VMSwitch RouteMetric=100) cannot tie or lose
+    /// effective metric (RouteMetric + InterfaceMetric) against a fallback adapter.
+    /// </summary>
+    public static async Task NormalizeDefaultRouteMetricIpv4(
+        int interfaceIndex,
+        string gateway,
+        CancellationToken ct = default)
+        => await RunNetsh(
+            $"interface ipv4 set route prefix=0.0.0.0/0 interface={interfaceIndex} nexthop={gateway} metric=0 store=active",
+            ct);
+
+    /// <summary>
     /// Computes the fallback metric for a given priority group.
-    /// Active group (priority 0) gets 10. Priority 1 → 110, priority 2 → 120, etc.
-    /// This gives Windows a native fallback order even between our polling cycles.
+    /// Active group gets 10. Fallbacks start at 1000 (P0 → 1000, P1 → 1100, P2 → 1200, ...)
+    /// so non-zero Windows RouteMetrics (e.g., 100, 256, 512) can never tie or invert routing order.
     /// </summary>
     public static int ComputeFallbackMetric(int priority)
-        => 100 + (priority * 10);
+        => Math.Clamp(1000 + (Math.Max(0, priority) * 100), 1000, 9999);
 
     // ── Private ───────────────────────────────────────────────────────────────
 

@@ -63,15 +63,15 @@ public sealed class SwitchProtocol
         OnSwitchStarted?.Invoke(targetGroup);
 
         // Step 2: Set metrics
-        // Active group → metric 10 (all healthy members get same metric → Windows load-balances)
-        // All other present adapters → fallback metric based on priority order
+        // Active group → ActiveMetric (10) + normalize RouteMetric=0 (all healthy members load-balance)
+        // All other present adapters → wide fallback metric (1000 + priority * 100)
         var metricTasks = allAdapters
             .Where(a => a.InterfaceIndex >= 0)
             .Select(async adapter =>
             {
                 bool isInTargetGroup = adapter.Priority == targetPriority && adapter.IsHealthy;
                 int metric = isInTargetGroup
-                    ? 10
+                    ? MetricManager.ActiveMetric
                     : MetricManager.ComputeFallbackMetric(adapter.Priority);
 
                 try
@@ -86,6 +86,26 @@ public sealed class SwitchProtocol
                 catch (Exception ex)
                 {
                     _log($"[Switch] Failed to set metric for {adapter.Identifier}: {ex.Message}");
+                }
+
+                if (isInTargetGroup && !string.IsNullOrWhiteSpace(adapter.DefaultGateway))
+                {
+                    try
+                    {
+                        await _metricController.NormalizeDefaultRouteMetric(
+                            adapter.InterfaceIndex,
+                            adapter.DefaultGateway,
+                            ct);
+                        _log($"[Switch] {adapter.Identifier} → default route ({adapter.DefaultGateway}) metric 0");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log($"[Switch] Failed to normalize route metric for {adapter.Identifier}: {ex.Message}");
+                    }
                 }
             });
 

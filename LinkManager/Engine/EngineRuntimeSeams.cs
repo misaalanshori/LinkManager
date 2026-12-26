@@ -8,7 +8,8 @@ internal readonly record struct ResolvedAdapterInfo(
     string? CurrentIp,
     string? InterfaceName,
     int InterfaceIndex,
-    IReadOnlyList<IPAddress> DnsServers);
+    IReadOnlyList<IPAddress> DnsServers,
+    string? DefaultGateway = null);
 
 internal interface IAdapterRuntime
 {
@@ -28,6 +29,7 @@ internal interface IMetricController
 {
     Task SetMetricDual(int interfaceIndex, int metric, CancellationToken ct = default);
     Task ResetToAutomatic(int interfaceIndex, CancellationToken ct = default);
+    Task NormalizeDefaultRouteMetric(int interfaceIndex, string gateway, CancellationToken ct = default);
 }
 
 internal interface INetworkChangeSource : IDisposable
@@ -45,7 +47,8 @@ internal sealed class DefaultAdapterRuntime : IAdapterRuntime
         var ip = AdapterResolver.ResolveIp(identifier, iface);
         var ifIndex = AdapterResolver.GetIpv4InterfaceIndex(iface);
         var dns = AdapterResolver.GetIpv4DnsServers(iface);
-        return new ResolvedAdapterInfo(ip, iface?.Name, ifIndex, dns);
+        var gw = AdapterResolver.GetFirstIpv4Gateway(iface);
+        return new ResolvedAdapterInfo(ip, iface?.Name, ifIndex, dns, gw);
     }
 }
 
@@ -58,6 +61,9 @@ internal sealed class DefaultMetricController : IMetricController
 
     public Task ResetToAutomatic(int interfaceIndex, CancellationToken ct = default)
         => MetricManager.ResetToAutomatic(interfaceIndex, ct);
+
+    public Task NormalizeDefaultRouteMetric(int interfaceIndex, string gateway, CancellationToken ct = default)
+        => MetricManager.NormalizeDefaultRouteMetricIpv4(interfaceIndex, gateway, ct);
 }
 
 internal sealed class SystemNetworkChangeSource : INetworkChangeSource
